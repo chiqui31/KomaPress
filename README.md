@@ -34,7 +34,18 @@ models/
 ```bash
 python main.py path/to/chapter              # -> output/<chapter>.json
 python main.py path/to/chapter --preview    # + output/<chapter>/<page>.jpg
+python main.py path/to/chapter --view       # + open the viewer when done
 ```
+
+Open saved results in the viewer:
+
+```bash
+python -m komapress.viewer output/<chapter>.json
+```
+
+Mouse wheel zooms, drag pans, `F` fits the page, `Left` / `Right` change
+page, the toolbar shows / hides each kind of region. Hovering a region
+highlights it and shows its confidence.
 
 ## Layout
 
@@ -44,5 +55,6 @@ komapress/
 ├── config.py        paths and thresholds
 ├── detector.py      YOLO11-seg ONNX wrapper
 ├── chapter.py       Element / Page / Chapter + JSON save / load
-└── preview.py       draw detections over pages
+├── preview.py       draw detections over pages
+└── viewer.py        read-only Qt viewer (PySide6)
 ```

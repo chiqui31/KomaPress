@@ -2,6 +2,7 @@
 
     python main.py path/to/chapter              -> output/<chapter>.json
     python main.py path/to/chapter --preview    -> + output/<chapter>/<page>.jpg
+    python main.py path/to/chapter --view       -> + open the viewer when done
 """
 
 import argparse
@@ -18,6 +19,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("chapter", type=Path, help="folder of page images")
     parser.add_argument("--preview", action="store_true", help="also save pages with detections drawn")
+    parser.add_argument("--view", action="store_true", help="open the viewer when done")
     args = parser.parse_args()
 
     chapter = Chapter(args.chapter)
@@ -41,6 +43,10 @@ def main() -> None:
         preview_dir = config.OUTPUT_DIR / chapter.name
         save_previews(chapter.pages, preview_dir)
         print(f"Previews in {preview_dir}")
+
+    if args.view:
+        from komapress.viewer import run_viewer  # Qt is only loaded when needed
+        run_viewer(chapter)
 
 
 if __name__ == "__main__":
