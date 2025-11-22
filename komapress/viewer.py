@@ -1,9 +1,8 @@
-"""Read-only chapter viewer: pages with their detections drawn over them, loaded
-from a JSON file (the chapter's one, with annotations from the detection step).
+"""Page viewer widget: one page with its detections drawn over it (used by the
+GUI's middle panel).
 
-Mouse wheel zooms (around the cursor), drag pans, F fits the page,
-Left / Right (or Page Up / Page Down) change page. Hovering a region
-highlights it and shows its confidence (the color gives its kind).
+Mouse wheel zooms (around the cursor), drag pans. Hovering a region highlights
+it and shows its confidence (the color gives its kind).
 
 [Qt scene]
 One QGraphicsScene in image pixels (= JSON coordinates): the page pixmap at
@@ -14,22 +13,16 @@ one call.
 
 from __future__ import annotations
 
-import argparse
 import math
-import sys
-from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import (
-    QColor, QFont, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QShortcut,
-)
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QGraphicsItem, QGraphicsPixmapItem, QGraphicsPolygonItem,
-    QGraphicsScene, QGraphicsView, QListWidget, QMainWindow, QSplitter,
+    QGraphicsItem, QGraphicsPixmapItem, QGraphicsPolygonItem, QGraphicsScene, QGraphicsView,
 )
 
-from komapress.chapter import Chapter, Element
+from komapress.chapter import Element
 
 KINDS = ("panel", "bubble", "sfx", "text")  # drawing order: smallest on top
 COLORS = {
@@ -44,9 +37,7 @@ HOVER_LINE_WIDTH = 4     # outline width of the region under the mouse
 HOVER_FONT_SIZE = 10     # points, confidence label of the hovered region
 ZOOM_STEP = 1.25
 MIN_ZOOM, MAX_ZOOM = 0.05, 20.0
-MIN_WINDOW_SIZE = (1024, 640)  # logical pixels
-FIT_MARGIN = 16                # screen pixels around a fitted page
-LIST_MIN_WIDTH = 120           # page list never narrower than this
+FIT_MARGIN = 16          # screen pixels around a fitted page
 
 
 def to_pixmap(rgb: np.ndarray) -> QPixmap:
@@ -110,12 +101,19 @@ class PageView(QGraphicsView):
         self.hover_label = OutlinedText()
         self.fitted = True  # follow window resizes until the user zooms
 
-    def show_page(self, pixmap: QPixmap, elements: list[Element]) -> None:
+    def clear_page(self) -> None:
+        """Empty view (no chapter, or the page could not be decoded)."""
         scene = self.scene()
         self.hovered = None
         if self.hover_label.scene() is scene:
             scene.removeItem(self.hover_label)  # kept across pages (clear() would delete it)
         scene.clear()
+        scene.setSceneRect(QRectF())
+        self.layers, self.elements = {}, {}
+
+    def show_page(self, pixmap: QPixmap, elements: list[Element]) -> None:
+        self.clear_page()
+        scene = self.scene()
         page = QGraphicsPixmapItem(pixmap)
         page.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
         scene.addItem(page)
@@ -230,127 +228,3 @@ class PageView(QGraphicsView):
     @property
     def zoom(self) -> float:
         return self.transform().m11()
-
-
-# ------------------------------------------------------------------------------
-# Main window
-# ------------------------------------------------------------------------------
-
-class Viewer(QMainWindow):
-    def __init__(self, chapter: Chapter) -> None:
-        super().__init__()
-        self.chapter = chapter
-        self.setWindowTitle(f"KomaPress - {chapter.name}")
-
-        self.view = PageView()
-        self.page_list = QListWidget()
-        for page in chapter.pages:
-            self.page_list.addItem(f"{page.filename}  ({len(page.elements)})")
-        self.page_list.currentRowChanged.connect(self.show_page)
-
-        # Separator limits: see `limit_splitter`
-        self.page_list.setMinimumWidth(LIST_MIN_WIDTH)
-        self.splitter = QSplitter()
-        self.splitter.addWidget(self.page_list)
-        self.splitter.addWidget(self.view)
-        self.splitter.setChildrenCollapsible(False)
-        self.splitter.setStretchFactor(1, 1)
-        self.splitter.setSizes([220, 1100])
-        self.splitter.splitterMoved.connect(self.limit_splitter)
-        self.setCentralWidget(self.splitter)
-
-        # Toolbar: one checkbox per kind (with chapter totals), fit
-        toolbar = self.addToolBar("View")
-        toolbar.setMovable(False)
-        self.kind_boxes: dict[str, QCheckBox] = {}
-        for kind in KINDS:
-            total = sum(len(p.of_kind(kind)) for p in chapter.pages)
-            box = QCheckBox(f"{kind} ({total})")
-            box.setChecked(True)
-            box.toggled.connect(self.update_visibility)
-            toolbar.addWidget(box)
-            self.kind_boxes[kind] = box
-        toolbar.addSeparator()
-        fit = toolbar.addAction("Fit page (F)", self.view.fit)
-        fit.setToolTip("Reset the zoom so the whole page fits the window")
-
-        for key, slot in (
-            (Qt.Key.Key_Right, lambda: self.step(1)), (Qt.Key.Key_PageDown, lambda: self.step(1)),
-            (Qt.Key.Key_Left, lambda: self.step(-1)), (Qt.Key.Key_PageUp, lambda: self.step(-1)),
-            (Qt.Key.Key_F, self.view.fit),
-        ):
-            QShortcut(QKeySequence(key), self, slot)
-
-        if chapter.pages:
-            self.page_list.setCurrentRow(0)
-        else:
-            self.statusBar().showMessage("No page in this chapter.")
-
-    def show_page(self, index: int) -> None:
-        if not 0 <= index < len(self.chapter.pages):
-            return
-        page = self.chapter.pages[index]
-        try:
-            rgb = page.load_image()
-        except (OSError, ValueError) as exc:
-            self.view.scene().clear()
-            self.statusBar().showMessage(f"{page.filename}: {exc}")
-            return
-        self.view.show_page(to_pixmap(rgb), page.elements)
-        self.update_visibility()
-        self.limit_splitter()  # the new page may have another aspect ratio
-        counts = ", ".join(f"{len(page.of_kind(k))} {k}" for k in KINDS)
-        self.statusBar().showMessage(
-            f"{index + 1}/{len(self.chapter.pages)}   {page.filename}   "
-            f"{page.width}x{page.height}   {counts}"
-        )
-
-    def step(self, delta: int) -> None:
-        row = self.page_list.currentRow() + delta
-        if 0 <= row < self.page_list.count():
-            self.page_list.setCurrentRow(row)
-
-    def limit_splitter(self, *_: object) -> None:
-        """Keep the page view at least as wide as the fitted page at full
-        height (`PageView.width_for_full_height`): the list gives way, down to
-        LIST_MIN_WIDTH. Only the separator is limited, never the window size,
-        so a narrow window still works (the page is then fitted smaller)."""
-        needed = self.view.width_for_full_height()
-        if needed is None:
-            return
-        list_w, view_w = self.splitter.sizes()
-        if view_w >= needed:
-            return
-        total = list_w + view_w
-        new_list = max(LIST_MIN_WIDTH, total - needed)
-        if new_list != list_w:
-            self.splitter.setSizes([new_list, total - new_list])
-
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self.limit_splitter()  # a taller window needs a wider page view
-
-    def update_visibility(self) -> None:
-        self.view.set_visible({kind: box.isChecked() for kind, box in self.kind_boxes.items()})
-
-
-def run_viewer(chapter: Chapter) -> int:
-    app = QApplication.instance() or QApplication(sys.argv)
-    window = Viewer(chapter)
-    # Minimum size when un-maximized / resized, capped to the screen (high
-    # display scaling can leave less than MIN_WINDOW_SIZE logical pixels)
-    screen = app.primaryScreen().availableGeometry()
-    window.setMinimumSize(min(MIN_WINDOW_SIZE[0], screen.width()), min(MIN_WINDOW_SIZE[1], screen.height()))
-    window.showMaximized()  # fills the screen's available area (taskbar excluded)
-    return app.exec()
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description="View a chapter's detections.")
-    parser.add_argument("json", type=Path, help="chapter JSON written by main.py")
-    args = parser.parse_args()
-    sys.exit(run_viewer(Chapter.load_json(args.json)))
-
-
-if __name__ == "__main__":
-    main()

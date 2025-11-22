@@ -2,51 +2,45 @@
 
     python main.py path/to/chapter              -> output/<chapter>.json
     python main.py path/to/chapter --preview    -> + output/<chapter>/<page>.jpg
-    python main.py path/to/chapter --view       -> + open the viewer when done
+    python main.py path/to/chapter --gui        -> + open the GUI when done
 """
 
 import argparse
-import time
+import logging
 from pathlib import Path
 
 from komapress import config
-from komapress.chapter import Chapter, Element
-from komapress.detector import YoloSeg
+from komapress.chapter import Chapter
+from komapress.detection import detect_pages, load_detector
 from komapress.preview import save_previews
+
+log = logging.getLogger("komapress")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("chapter", type=Path, help="folder of page images")
     parser.add_argument("--preview", action="store_true", help="also save pages with detections drawn")
-    parser.add_argument("--view", action="store_true", help="open the viewer when done")
+    parser.add_argument("--gui", action="store_true", help="open the GUI when done")
     args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
 
     chapter = Chapter(args.chapter)
-    print(f"{chapter.name}: {len(chapter.pages)} page(s)")
-    detector = YoloSeg(config.YOLO_SEG_PATH, config.CONF_THRESHOLD, config.IOU_THRESHOLD)
-
-    started = time.perf_counter()
-    for n, page in enumerate(chapter.pages, start=1):
-        t0 = time.perf_counter()
-        detections = detector.inference(page.load_image())
-        page.elements = [Element(d.label, d.conf, d.bbox, d.polygon) for d in detections]
-        counts = ", ".join(f"{len(page.of_kind(k))} {k}" for k in YoloSeg.CLASSES)
-        print(f"  [{n}/{len(chapter.pages)}] {page.filename}: {counts} ({time.perf_counter() - t0:.2f}s)")
-    print(f"Done in {time.perf_counter() - started:.1f}s")
+    log.info("%s: %d page(s)", chapter.name, len(chapter.pages))
+    detect_pages(load_detector(), chapter.pages)
 
     json_path = config.OUTPUT_DIR / f"{chapter.name}.json"
     chapter.save_json(json_path)
-    print(f"Saved {json_path}")
+    log.info("Saved %s", json_path)
 
     if args.preview:
         preview_dir = config.OUTPUT_DIR / chapter.name
         save_previews(chapter.pages, preview_dir)
-        print(f"Previews in {preview_dir}")
+        log.info("Previews in %s", preview_dir)
 
-    if args.view:
-        from komapress.viewer import run_viewer  # Qt is only loaded when needed
-        run_viewer(chapter)
+    if args.gui:
+        from komapress.gui import run_gui  # Qt is only loaded when needed
+        run_gui(chapter)
 
 
 if __name__ == "__main__":
