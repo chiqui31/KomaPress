@@ -4,9 +4,14 @@ from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 MODELS_DIR = ROOT_DIR / "models"
-OUTPUT_DIR = ROOT_DIR / "output"   # json results + preview images
+OUTPUT_DIR = ROOT_DIR / "output"   # chapter JSON files
 
 YOLO_SEG_PATH = MODELS_DIR / "yolo11s-seg.onnx"
+OCR_DIR = MODELS_DIR / "manga-ocr-onnx"   # encoder_model.onnx, decoder_model.onnx, vocab.txt
 
+# Detection
 CONF_THRESHOLD = 0.5
 IOU_THRESHOLD = 0.45
+
+# OCR: text boxes decoded together (larger = faster, more RAM)
+OCR_BATCH_SIZE = 8

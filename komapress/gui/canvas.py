@@ -1,0 +1,549 @@
+"""Page canvas: one page with its regions drawn over it, and box editing
+(used by the GUI's middle panel).
+
+[Mouse]
+    wheel                         zoom around the cursor
+    middle drag / Space + drag    pan
+    click                         select the smallest editable region under the
+                                  cursor (`editable_kinds`; elsewhere: deselect)
+    drag                          draw a new box, over other regions too
+                                  (panels cover most of the page)
+    drag the selected region      move it
+    drag a handle                 resize the selected region (it becomes a box)
+    Escape                        deselect
+Hovering a region highlights it and shows its confidence (the color gives its
+kind).
+
+[Edits]
+The canvas never changes the page data itself: it previews a drag and emits a
+signal when the mouse is released (`box_drawn`, `region_moved`,
+`region_resized`). The window applies the edit as an undoable command, then
+calls `set_elements` to redraw.
+
+[Qt scene]
+One QGraphicsScene in image pixels (= JSON coordinates): the page pixmap at
+the bottom, one polygon item per element above it, one hover label on top.
+Items are grouped by kind so that a checkbox shows / hides a whole kind in
+one call. Selection handles are painted over the scene in screen pixels
+(`drawForeground`), so they keep their size at any zoom.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import numpy as np
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import (
+    QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
+)
+from PySide6.QtWidgets import (
+    QApplication, QGraphicsItem, QGraphicsPixmapItem, QGraphicsPolygonItem, QGraphicsRectItem,
+    QGraphicsScene, QGraphicsView,
+)
+
+from komapress.core.chapter import Element
+
+KINDS = ("panel", "bubble", "sfx", "text")  # drawing order: smallest on top
+COLORS = {
+    "panel": QColor(40, 120, 255),
+    "bubble": QColor(0, 190, 120),
+    "sfx": QColor(230, 150, 0),
+    "text": QColor(235, 50, 50),
+}
+FILL_ALPHA = 40          # 0-255, polygon fill opacity
+LINE_WIDTH = 2           # outline width in screen pixels
+HOVER_LINE_WIDTH = 4     # outline width of the region under the mouse / selected
+HOVER_FONT_SIZE = 10     # points, confidence label of the hovered region
+ZOOM_STEP = 1.25
+MIN_ZOOM, MAX_ZOOM = 0.05, 20.0
+FIT_MARGIN = 16          # screen pixels around a fitted page
+HANDLE_SIZE = 9          # selection handles, screen pixels
+MIN_BOX_SIZE = 6         # smallest box that can be drawn / resized, screen pixels
+
+# Resize handles: name -> (x, y) position on the box, 0 = left / top, 1 = right / bottom
+HANDLES = {
+    "tl": (0, 0), "t": (0.5, 0), "tr": (1, 0), "r": (1, 0.5),
+    "br": (1, 1), "b": (0.5, 1), "bl": (0, 1), "l": (0, 0.5),
+}
+HANDLE_CURSORS = {
+    "tl": Qt.CursorShape.SizeFDiagCursor, "br": Qt.CursorShape.SizeFDiagCursor,
+    "tr": Qt.CursorShape.SizeBDiagCursor, "bl": Qt.CursorShape.SizeBDiagCursor,
+    "t": Qt.CursorShape.SizeVerCursor, "b": Qt.CursorShape.SizeVerCursor,
+    "l": Qt.CursorShape.SizeHorCursor, "r": Qt.CursorShape.SizeHorCursor,
+}
+
+
+def to_pixmap(rgb: np.ndarray) -> QPixmap:
+    """(H, W, 3) RGB uint8 -> QPixmap (`fromImage` copies the pixels, so the
+    array can be dropped right after)."""
+    h, w = rgb.shape[:2]
+    image = QImage(rgb.data, w, h, rgb.strides[0], QImage.Format.Format_RGB888)
+    return QPixmap.fromImage(image)
+
+
+def to_qpolygon(polygon: np.ndarray) -> QPolygonF:
+    return QPolygonF([QPointF(float(x), float(y)) for x, y in polygon])
+
+
+# ------------------------------------------------------------------------------
+# Hover label
+# ------------------------------------------------------------------------------
+
+class OutlinedText(QGraphicsItem):
+    """Bold text with a white outline, readable on any background. Constant
+    size on screen; drawn just above its position (baseline at y = 0)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.path = QPainterPath()
+        self.color = QColor(0, 0, 0)
+        self.font = QFont()
+        self.font.setPointSize(HOVER_FONT_SIZE)
+        self.font.setBold(True)
+        self.outline = QPen(QColor(255, 255, 255), 4)
+        self.outline.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+        self.setZValue(1)  # above every polygon
+
+    def set_text(self, text: str, color: QColor) -> None:
+        self.prepareGeometryChange()
+        self.path = QPainterPath()
+        self.path.addText(0, -4, self.font, text)
+        self.color = color
+
+    def boundingRect(self) -> QRectF:
+        return self.path.boundingRect().adjusted(-3, -3, 3, 3)
+
+    def paint(self, painter: QPainter, option, widget=None) -> None:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.strokePath(self.path, self.outline)  # outline first, text on top
+        painter.fillPath(self.path, self.color)
+
+
+# ------------------------------------------------------------------------------
+# Canvas
+# ------------------------------------------------------------------------------
+
+@dataclass
+class _Drag:
+    """Mouse drag in progress (left button, or middle button for "pan")."""
+    mode: str                         # "pan", "move", "resize" or "draw"
+    start: QPointF                    # scene position (view position for "pan")
+    element: Element | None = None    # moved / resized region, or region clicked
+                                      # when "draw" ends up being a simple click
+    origin: QPolygonF | None = None   # its outline when the drag started
+    handle: str = ""                  # resize handle name
+    started: bool = False             # mouse went past the drag distance
+
+
+class PageCanvas(QGraphicsView):
+    selection_changed = Signal(object)        # Element | None
+    box_drawn = Signal(QRectF)                # new box, page pixels
+    region_moved = Signal(object, float, float)   # element, dx, dy
+    region_resized = Signal(object, QRectF)       # element, new box
+
+    def __init__(self, editable_kinds: set[str] | None = None) -> None:
+        super().__init__()
+        self.editable_kinds = set(KINDS if editable_kinds is None else editable_kinds)
+        self.setScene(QGraphicsScene(self))
+        self.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        self.setBackgroundBrush(QColor(45, 45, 48))
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)  # Space / Escape keys
+        self.layers: dict[str, list[QGraphicsPolygonItem]] = {}
+        self.items_by_element: dict[Element, QGraphicsPolygonItem] = {}
+        self.elements: dict[QGraphicsPolygonItem, Element] = {}
+        self.hovered: QGraphicsPolygonItem | None = None
+        self.selected: Element | None = None
+        self.hover_label = OutlinedText()
+        self.draw_preview = QGraphicsRectItem()
+        self.draw_preview.setZValue(2)
+        self.drag: _Drag | None = None
+        self.editable = True
+        self.space_down = False
+        self.fitted = True  # follow window resizes until the user zooms
+
+    # Page and regions ---------------------------------------------------------
+
+    def clear_page(self) -> None:
+        """Empty view (no chapter, or the page could not be decoded)."""
+        scene = self.scene()
+        self.hovered, self.drag = None, None
+        self._set_selected(None)
+        for item in (self.hover_label, self.draw_preview):
+            if item.scene() is scene:
+                scene.removeItem(item)  # kept across pages (clear() would delete them)
+        scene.clear()
+        scene.setSceneRect(QRectF())
+        self.layers, self.items_by_element, self.elements = {}, {}, {}
+
+    def show_page(self, pixmap: QPixmap, elements: list[Element]) -> None:
+        self.clear_page()
+        scene = self.scene()
+        page = QGraphicsPixmapItem(pixmap)
+        page.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+        page.setZValue(-1)
+        scene.addItem(page)
+        scene.setSceneRect(page.boundingRect())
+        self.hover_label.hide()
+        scene.addItem(self.hover_label)
+        self.draw_preview.hide()
+        scene.addItem(self.draw_preview)
+        self.set_elements(elements)
+        self.fit()
+
+    def set_elements(self, elements: list[Element], select: Element | None = None) -> None:
+        """(Re)draw the regions without touching the page image or the zoom.
+        `select` becomes the selection; otherwise it is kept if still there."""
+        scene = self.scene()
+        for item in self.elements:
+            scene.removeItem(item)
+        self.hovered = None
+        self.hover_label.hide()
+        self.layers = {kind: [] for kind in KINDS}
+        self.items_by_element, self.elements = {}, {}
+        for kind in KINDS:
+            for e in elements:
+                if e.kind == kind:
+                    self.layers[kind].append(self._add_element(e))
+        previous = self.selected
+        keep = select if select is not None else previous
+        self.selected = None  # its item is gone: restyle the new one
+        if keep in self.items_by_element:
+            self._set_selected(keep)
+        elif previous is not None:
+            self.viewport().update()
+            self.selection_changed.emit(None)  # the selected region was removed
+
+    def _add_element(self, e: Element) -> QGraphicsPolygonItem:
+        color = COLORS.get(e.kind, QColor(200, 200, 200))
+        item = QGraphicsPolygonItem(to_qpolygon(e.polygon))
+        item.setPen(self._pen(color, LINE_WIDTH))
+        fill = QColor(color)
+        fill.setAlpha(FILL_ALPHA)
+        item.setBrush(fill)
+        self.scene().addItem(item)
+        self.items_by_element[e] = item
+        self.elements[item] = e
+        return item
+
+    @staticmethod
+    def _pen(color: QColor, width: float) -> QPen:
+        pen = QPen(color, width)
+        pen.setCosmetic(True)  # width in screen pixels, whatever the zoom
+        return pen
+
+    def set_visible(self, kinds: dict[str, bool]) -> None:
+        for kind, items in self.layers.items():
+            for item in items:
+                item.setVisible(kinds.get(kind, True))
+        if self.hovered is not None and not self.hovered.isVisible():
+            self._set_hovered(None)
+        if self.selected is not None and not self.items_by_element[self.selected].isVisible():
+            self._set_selected(None)
+
+    def set_editable(self, editable: bool) -> None:
+        """Read-only while detection rewrites the pages."""
+        self.editable = editable
+        if not editable:
+            self._set_selected(None)
+
+    @property
+    def page_rect(self) -> QRectF:
+        return self.scene().sceneRect()
+
+    # Selection and hover ------------------------------------------------------
+
+    def _set_selected(self, element: Element | None) -> None:
+        if element is self.selected:
+            return
+        previous = self.items_by_element.get(self.selected) if self.selected else None
+        self.selected = element
+        if previous is not None and previous is not self.hovered:
+            previous.setPen(self._pen(previous.pen().color(), LINE_WIDTH))
+        if element is not None:
+            item = self.items_by_element[element]
+            item.setPen(self._pen(item.pen().color(), HOVER_LINE_WIDTH))
+        self.viewport().update()  # handles
+        self.selection_changed.emit(element)
+
+    def deselect(self) -> None:
+        self._set_selected(None)
+
+    def select(self, element: Element) -> None:
+        """Select `element` (e.g. from the text list) and scroll it into view."""
+        item = self.items_by_element.get(element)
+        if item is None or not self.editable:
+            return
+        item.setVisible(True)
+        self._set_selected(element)
+        self.ensureVisible(item, 40, 40)
+
+    def _set_hovered(self, item: QGraphicsPolygonItem | None) -> None:
+        """Thicker outline + confidence label on the region under the mouse."""
+        if item is self.hovered:
+            return
+        if self.hovered is not None and self.elements.get(self.hovered) is not self.selected:
+            self.hovered.setPen(self._pen(self.hovered.pen().color(), LINE_WIDTH))
+        self.hovered = item
+        if item is None:
+            self.hover_label.hide()
+            return
+        e = self.elements[item]
+        color = item.pen().color()
+        item.setPen(self._pen(color, HOVER_LINE_WIDTH))
+        self.hover_label.set_text(f"{e.conf:.2f}", color)
+        self.hover_label.setPos(e.bbox[0], e.bbox[1])
+        self.hover_label.show()
+
+    def _region_at(self, scene_pos: QPointF, editable: bool = False) -> QGraphicsPolygonItem | None:
+        """Smallest visible region under the point (a text inside a bubble
+        inside a panel -> the text), among the editable kinds if `editable`."""
+        hits = [
+            it for it in self.scene().items(scene_pos)
+            if it in self.elements and it.isVisible()
+            and (not editable or self.elements[it].kind in self.editable_kinds)
+        ]
+        area = lambda it: it.boundingRect().width() * it.boundingRect().height()
+        return min(hits, key=area, default=None)
+
+    def _handle_rects(self) -> dict[str, QRectF]:
+        """Handles of the selected region, in viewport pixels."""
+        if self.selected is None:
+            return {}
+        box = self.mapFromScene(self.items_by_element[self.selected].polygon().boundingRect()).boundingRect()
+        half = HANDLE_SIZE / 2
+        return {
+            name: QRectF(box.left() + fx * box.width() - half, box.top() + fy * box.height() - half,
+                         HANDLE_SIZE, HANDLE_SIZE)
+            for name, (fx, fy) in HANDLES.items()
+        }
+
+    def _handle_at(self, view_pos: QPointF) -> str:
+        for name, rect in self._handle_rects().items():
+            if rect.adjusted(-3, -3, 3, 3).contains(view_pos):  # a little easier to grab
+                return name
+        return ""
+
+    def drawForeground(self, painter: QPainter, rect: QRectF) -> None:
+        """Selection handles: white squares with the region's color, screen-sized."""
+        handles = self._handle_rects()
+        if not handles:
+            return
+        color = self.items_by_element[self.selected].pen().color()
+        painter.save()
+        painter.resetTransform()  # viewport pixels
+        painter.setPen(QPen(color, 1.5))
+        painter.setBrush(QColor(255, 255, 255))
+        for r in handles.values():
+            painter.drawRect(r)
+        painter.restore()
+
+    # Mouse --------------------------------------------------------------------
+
+    def mousePressEvent(self, event) -> None:
+        self.setFocus()
+        pos = event.position()
+        scene_pos = self.mapToScene(pos.toPoint())
+        if event.button() == Qt.MouseButton.MiddleButton or (
+                event.button() == Qt.MouseButton.LeftButton and self.space_down):
+            self.drag = _Drag("pan", pos)
+            self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
+            return
+        if event.button() != Qt.MouseButton.LeftButton or self.page_rect.isEmpty() or not self.editable:
+            return super().mousePressEvent(event)
+
+        handle = self._handle_at(pos)
+        if handle:
+            item = self.items_by_element[self.selected]
+            self.drag = _Drag("resize", scene_pos, self.selected, item.polygon(), handle)
+            return
+        item = self._region_at(scene_pos, editable=True)
+        clicked = self.elements[item] if item is not None else None
+        if clicked is not None and clicked is self.selected:
+            self.drag = _Drag("move", scene_pos, clicked, item.polygon())
+        elif self.page_rect.contains(scene_pos):
+            self.drag = _Drag("draw", scene_pos, clicked)  # click = select `clicked`
+        else:
+            self._set_selected(None)
+
+    def mouseMoveEvent(self, event) -> None:
+        pos = event.position()
+        scene_pos = self.mapToScene(pos.toPoint())
+        drag = self.drag
+        if drag is None:
+            self._update_hover(pos, scene_pos)
+            return super().mouseMoveEvent(event)
+
+        if drag.mode == "pan":
+            delta = pos - drag.start
+            drag.start = pos
+            self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - round(delta.x()))
+            self.verticalScrollBar().setValue(self.verticalScrollBar().value() - round(delta.y()))
+            return
+        if not drag.started:  # ignore tiny moves: a click is not a drag
+            moved = self.mapFromScene(scene_pos) - self.mapFromScene(drag.start)
+            if moved.manhattanLength() < QApplication.startDragDistance():
+                return
+            drag.started = True
+            self._set_hovered(None)
+
+        if drag.mode == "move":
+            item = self.items_by_element[drag.element]
+            dx, dy = self._clamped_move(drag.origin.boundingRect(), scene_pos - drag.start)
+            item.setPolygon(drag.origin.translated(dx, dy))
+        elif drag.mode == "resize":
+            item = self.items_by_element[drag.element]
+            item.setPolygon(QPolygonF(self._resized(drag.origin.boundingRect(), drag.handle, scene_pos)))
+        elif drag.mode == "draw":
+            self.draw_preview.setPen(self._pen(QColor(255, 255, 255), LINE_WIDTH))
+            self.draw_preview.setRect(QRectF(drag.start, self._clamped(scene_pos)).normalized())
+            self.draw_preview.show()
+        self.viewport().update()
+
+    def mouseReleaseEvent(self, event) -> None:
+        drag, self.drag = self.drag, None
+        if drag is None:
+            return super().mouseReleaseEvent(event)
+        if drag.mode == "pan":
+            self._update_cursor(event.position(), self.mapToScene(event.position().toPoint()))
+            return
+        if not drag.started:  # simple click
+            if drag.mode == "draw":
+                self._set_selected(drag.element)
+            return
+
+        min_size = MIN_BOX_SIZE / self.zoom
+        if drag.mode == "move":
+            item = self.items_by_element[drag.element]
+            moved = item.polygon().boundingRect().topLeft() - drag.origin.boundingRect().topLeft()
+            if moved.manhattanLength() > 0:
+                self.region_moved.emit(drag.element, moved.x(), moved.y())
+        elif drag.mode == "resize":
+            item = self.items_by_element[drag.element]
+            box = item.polygon().boundingRect()
+            if box.width() >= min_size and box.height() >= min_size and box != drag.origin.boundingRect():
+                self.region_resized.emit(drag.element, box)
+            else:
+                item.setPolygon(drag.origin)  # too small: cancel
+        elif drag.mode == "draw":
+            box = self.draw_preview.rect()
+            self.draw_preview.hide()
+            if box.width() >= min_size and box.height() >= min_size:
+                self.box_drawn.emit(box)
+        self.viewport().update()
+
+    def _update_hover(self, pos: QPointF, scene_pos: QPointF) -> None:
+        item = self._region_at(scene_pos) if not self.page_rect.isEmpty() else None
+        self._set_hovered(item)
+        self._update_cursor(pos, scene_pos, item)
+
+    def _update_cursor(self, pos: QPointF, scene_pos: QPointF, item=None) -> None:
+        if self.space_down:
+            shape = Qt.CursorShape.OpenHandCursor
+        elif not self.editable or self.page_rect.isEmpty():
+            shape = Qt.CursorShape.ArrowCursor
+        elif handle := self._handle_at(pos):
+            shape = HANDLE_CURSORS[handle]
+        elif item is not None and self.elements[item] is self.selected:
+            shape = Qt.CursorShape.SizeAllCursor  # drag moves it
+        elif self.page_rect.contains(scene_pos):
+            shape = Qt.CursorShape.CrossCursor  # drag draws a box
+        else:
+            shape = Qt.CursorShape.ArrowCursor
+        self.viewport().setCursor(shape)
+
+    def leaveEvent(self, event) -> None:
+        super().leaveEvent(event)
+        if self.drag is None:
+            self._set_hovered(None)
+
+    # Geometry helpers (page pixels) -------------------------------------------
+
+    def _clamped(self, p: QPointF) -> QPointF:
+        r = self.page_rect
+        return QPointF(min(max(p.x(), r.left()), r.right()), min(max(p.y(), r.top()), r.bottom()))
+
+    def _clamped_move(self, box: QRectF, delta: QPointF) -> tuple[float, float]:
+        """Move `box` by `delta`, without leaving the page."""
+        r = self.page_rect
+        dx = min(max(delta.x(), r.left() - box.left()), r.right() - box.right())
+        dy = min(max(delta.y(), r.top() - box.top()), r.bottom() - box.bottom())
+        return dx, dy
+
+    def _resized(self, box: QRectF, handle: str, p: QPointF) -> QRectF:
+        """`box` with the sides of `handle` moved to `p` (inside the page)."""
+        p = self._clamped(p)
+        x1, y1, x2, y2 = box.left(), box.top(), box.right(), box.bottom()
+        if handle in ("tl", "l", "bl"):
+            x1 = p.x()
+        if handle in ("tr", "r", "br"):
+            x2 = p.x()
+        if handle in ("tl", "t", "tr"):
+            y1 = p.y()
+        if handle in ("bl", "b", "br"):
+            y2 = p.y()
+        return QRectF(QPointF(x1, y1), QPointF(x2, y2)).normalized()
+
+    # Keys ---------------------------------------------------------------------
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+            self.space_down = True
+            self.viewport().setCursor(Qt.CursorShape.OpenHandCursor)
+        elif event.key() == Qt.Key.Key_Escape:
+            self.deselect()
+        else:
+            super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+            self.space_down = False
+            self.viewport().setCursor(Qt.CursorShape.ArrowCursor)
+        else:
+            super().keyReleaseEvent(event)
+
+    # Zoom ---------------------------------------------------------------------
+
+    def fit(self) -> None:
+        """Whole page in the view, FIT_MARGIN pixels of padding around it."""
+        rect = self.page_rect
+        if rect.isEmpty():
+            return
+        vp = self.viewport()
+        s = min((vp.width() - 2 * FIT_MARGIN) / rect.width(),
+                (vp.height() - 2 * FIT_MARGIN) / rect.height())
+        if s > 0:
+            self.resetTransform()
+            self.scale(s, s)
+            self.centerOn(rect.center())
+        self.fitted = True
+
+    def width_for_full_height(self) -> int | None:
+        """Widget width at which the fitted page uses the full height (page
+        aspect ratio + padding). Zoom and scroll bars are ignored, so zooming
+        never changes it. None when no page is shown."""
+        rect = self.page_rect
+        if rect.isEmpty():
+            return None
+        frame = 2 * self.frameWidth()
+        page_h = self.height() - frame - 2 * FIT_MARGIN
+        return math.ceil(rect.width() * page_h / rect.height()) + 2 * FIT_MARGIN + frame
+
+    def wheelEvent(self, event) -> None:
+        factor = ZOOM_STEP if event.angleDelta().y() > 0 else 1 / ZOOM_STEP
+        zoom = self.transform().m11() * factor
+        if MIN_ZOOM <= zoom <= MAX_ZOOM:
+            self.fitted = False  # first: scroll bars appearing resize the view (no refit)
+            self.scale(factor, factor)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self.fitted:
+            self.fit()
+
+    @property
+    def zoom(self) -> float:
+        return self.transform().m11()

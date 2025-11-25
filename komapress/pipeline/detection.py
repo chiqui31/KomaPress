@@ -1,4 +1,4 @@
-"""Detection loop over pages, shared by the command line and the GUI.
+"""Detection loop over pages (run by the GUI in a background thread).
 
 Progress goes to the "komapress" logger: the terminal prints it, the GUI
 shows it in its console panel.
@@ -11,8 +11,8 @@ import time
 from typing import Callable, Sequence
 
 from komapress import config
-from komapress.chapter import Element, Page
-from komapress.detector import YoloSeg
+from komapress.core.chapter import Element, Page
+from komapress.ai.detector import YoloSeg
 
 log = logging.getLogger("komapress")
 
@@ -20,7 +20,7 @@ log = logging.getLogger("komapress")
 def load_detector() -> YoloSeg:
     started = time.perf_counter()
     detector = YoloSeg(config.YOLO_SEG_PATH, config.CONF_THRESHOLD, config.IOU_THRESHOLD)
-    log.info("Model loaded in %.1fs", time.perf_counter() - started)
+    log.info("Detection model loaded in %.1fs", time.perf_counter() - started)
     return detector
 
 

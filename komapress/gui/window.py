@@ -1,0 +1,722 @@
+"""KomaPress main window: chapter controls on the left, the page in the middle,
+texts and logs on the right.
+
+[Layout]
+    left     Open chapter / scope (all pages or current page) + Detect, OCR /
+             Save, Edit (undo / redo, delete), page list, current page info
+    middle   page canvas (`canvas.PageCanvas`), below it: first / previous
+             page, kind checkboxes + fit page, next / last page
+    right    texts of the current page (click: select the box), log console
+             (records of the "komapress" logger), progress + Cancel (only
+             while a step runs)
+
+[Steps: detection, OCR]
+Run in a background thread (`worker.PageWorker`), one page at a time, so the
+window stays responsive: pages can be browsed meanwhile and Cancel stops
+before the next page (OCR: the next batch). Editing is disabled meanwhile.
+Each model is loaded on its first run. A run is one undo step (`StepRun`,
+also when cancelled: it holds the finished pages) and is not saved by itself.
+
+[Editing]
+Text boxes only (EDIT_KIND): other kinds are shown, never edited. Every edit
+is an undoable command (`QUndoStack`): add, delete, move, resize. Undo / redo
+may switch to the page the edit belongs to. An edited region becomes a "user"
+region. Unsaved edits are signalled on the Save button and in the title (*),
+and offered to be saved before opening another chapter or closing.
+Moving or resizing a box clears its OCR text.
+"""
+
+from __future__ import annotations
+
+import html
+import logging
+import sys
+from pathlib import Path
+from typing import Any, Callable
+
+from PySide6.QtCore import QObject, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QKeySequence, QShortcut, QUndoStack
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QListWidget,
+    QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QStyle,
+    QToolButton, QVBoxLayout, QWidget,
+)
+
+from komapress import config
+from komapress.core.chapter import Chapter, Element, Page, box_polygon
+from komapress.gui.canvas import KINDS, PageCanvas, to_pixmap
+from komapress.gui.edits import AddRegion, Change, ChangeRegion, DeleteRegion, EditCommand, StepRun
+from komapress.gui.worker import Job, PageWorker
+from komapress.pipeline.detection import detect_pages, load_detector
+from komapress.pipeline.ocr import load_ocr, ocr_pages
+
+log = logging.getLogger("komapress")
+
+MIN_WINDOW_SIZE = (1024, 640)  # logical pixels
+LEFT_MIN_WIDTH = 180           # panels never narrower than this
+RIGHT_MIN_WIDTH = 220
+NAV_ICON_SIZE = 28             # page arrows below the image, pixels
+PROGRESS_HEIGHT = 30           # progress bar below the logs, pixels
+# Full-height band: the native Windows 11 style draws a thin line whatever the height
+PROGRESS_STYLE = """
+QProgressBar { border: 1px solid #9a9a9a; border-radius: 4px; background: #e8e8e8;
+               text-align: center; font-weight: bold; }
+QProgressBar::chunk { background: #3d8ee6; border-radius: 3px; }
+"""
+LOG_COLORS = {logging.WARNING: "#b36b00", logging.ERROR: "#c62828"}
+EDIT_KIND = "text"           # the only kind that can be drawn / edited (boxes only:
+                             # meaningless for bubbles and sfx, rarely rectangular)
+VISIBLE_KINDS = {"text"}     # kinds shown when the app opens
+EDIT_HINT = ("Drag: new text box. Click a text box: select it, drag it to move it, "
+             "its handles to resize it. Pan: middle button or Space + drag.")
+SAVE_DIRTY_STYLE = "QPushButton { font-weight: bold; color: #c62828; }"
+NO_TEXT_COLOR = QColor(150, 150, 150)  # text list: box not read yet
+
+
+# ------------------------------------------------------------------------------
+# Logs -> console panel
+# ------------------------------------------------------------------------------
+
+class _LogBridge(QObject):
+    message = Signal(int, str)  # (level, formatted line)
+
+
+class QtLogHandler(logging.Handler):
+    """Forwards log records to the GUI. Records may come from the detection
+    thread: the signal delivers them in the GUI thread (queued connection)."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.INFO)
+        self.bridge = _LogBridge()
+        self.setFormatter(logging.Formatter("%(asctime)s  %(message)s", "%H:%M:%S"))
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.bridge.message.emit(record.levelno, self.format(record))
+
+
+# ------------------------------------------------------------------------------
+# Main window
+# ------------------------------------------------------------------------------
+
+class MainWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.chapter: Chapter | None = None
+        self.models: dict[str, Any] = {}  # step name -> model, loaded on its first run
+        self.worker: PageWorker | None = None
+        self.n_done = 0
+        self.before_run: list[tuple[Page, object, str, Any]] = []  # values a run may change
+        self.text_rows: list[Element] = []  # text list row -> text region
+
+        self.undo_stack = QUndoStack(self)
+        # Bound methods, not lambdas: Qt drops these connections when the window
+        # is destroyed (a lambda would still run while the stack is being deleted)
+        self.undo_stack.cleanChanged.connect(self.update_title)
+        self.undo_stack.canUndoChanged.connect(self.update_buttons)
+        self.undo_stack.canRedoChanged.connect(self.update_buttons)
+
+        self.view = PageCanvas(editable_kinds={EDIT_KIND})
+        self.view.selection_changed.connect(self.on_selection_changed)
+        self.view.box_drawn.connect(self.on_box_drawn)
+        self.view.region_moved.connect(self.on_region_moved)
+        self.view.region_resized.connect(self.on_region_resized)
+
+        self.splitter = QSplitter()
+        self.splitter.addWidget(self._build_left_panel())
+        self.splitter.addWidget(self._build_middle_panel())
+        self.splitter.addWidget(self._build_right_panel())
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setSizes([260, 1000, 380])
+        self.splitter.splitterMoved.connect(self.limit_splitter)
+        self.setCentralWidget(self.splitter)
+
+        for key, slot in (
+            (Qt.Key.Key_Right, lambda: self.step(1)), (Qt.Key.Key_PageDown, lambda: self.step(1)),
+            (Qt.Key.Key_Left, lambda: self.step(-1)), (Qt.Key.Key_PageUp, lambda: self.step(-1)),
+            (Qt.Key.Key_Home, lambda: self.go_to(0)), (Qt.Key.Key_End, lambda: self.go_to(-1)),
+            (Qt.Key.Key_F, self.view.fit),
+            (Qt.Key.Key_Delete, self.delete_selected),
+            (QKeySequence.StandardKey.Undo, self.undo),
+            ("Ctrl+Y", self.redo), ("Ctrl+Shift+Z", self.redo),
+            ("Ctrl+Q", self.close),  # StandardKey.Quit is empty on Windows
+            (QKeySequence.StandardKey.Open, self.choose_chapter),
+            (QKeySequence.StandardKey.Save, self.save_chapter),
+        ):
+            QShortcut(QKeySequence(key), self, slot)
+
+        self.log_handler = QtLogHandler()
+        self.log_handler.bridge.message.connect(self.append_log)
+        log.addHandler(self.log_handler)
+        log.setLevel(logging.INFO)  # default is WARNING: INFO lines would never reach the console
+        self.set_chapter(None)
+
+    # Panels -------------------------------------------------------------------
+
+    def _build_left_panel(self) -> QWidget:
+        self.open_button = QPushButton("Open chapter…")
+        self.open_button.setToolTip("Folder of page images (Ctrl+O)")
+        self.open_button.clicked.connect(self.choose_chapter)
+
+        self.scope_box = QComboBox()
+        self.scope_box.addItems(["All pages", "Current page"])  # first item = default
+        self.detect_button = QPushButton("Detect")
+        self.detect_button.setToolTip("Detect panels, bubbles, texts and sfx "
+                                      "(replaces the page's previous regions)")
+        self.detect_button.clicked.connect(self.start_detection)
+        self.ocr_button = QPushButton("OCR")
+        self.ocr_button.setToolTip("Read the text boxes (replaces their previous text)")
+        self.ocr_button.clicked.connect(self.start_ocr)
+        step_row = QHBoxLayout()
+        step_row.addWidget(self.detect_button)
+        step_row.addWidget(self.ocr_button)
+
+        self.save_button = QPushButton("Save")
+        self.save_button.setToolTip("Write output/<chapter>.json (Ctrl+S)")
+        self.save_button.clicked.connect(self.save_chapter)
+
+        # Edit (text boxes): undo / redo, delete
+        self.undo_button = QPushButton("Undo")
+        self.undo_button.setToolTip("Undo the last edit (Ctrl+Z)")
+        self.undo_button.clicked.connect(self.undo)
+        self.redo_button = QPushButton("Redo")
+        self.redo_button.setToolTip("Redo (Ctrl+Y)")
+        self.redo_button.clicked.connect(self.redo)
+        self.delete_button = QPushButton("Delete text box")
+        self.delete_button.setToolTip("Delete the selected text box (Delete)")
+        self.delete_button.clicked.connect(self.delete_selected)
+        hint = QLabel(EDIT_HINT)
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #707070;")
+
+        undo_row = QHBoxLayout()
+        undo_row.addWidget(self.undo_button)
+        undo_row.addWidget(self.redo_button)
+
+        self.page_list = QListWidget()
+        self.page_info = QLabel()  # current page: number, file name, size
+        self.page_info.setWordWrap(True)
+        self.page_list.currentRowChanged.connect(self.show_page)
+        self.page_list.currentRowChanged.connect(lambda _row: self.update_nav_buttons())
+
+        panel = QWidget()
+        panel.setMinimumWidth(LEFT_MIN_WIDTH)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.addWidget(self.open_button)
+        layout.addSpacing(8)
+        layout.addWidget(self.scope_box)
+        layout.addLayout(step_row)
+        layout.addSpacing(8)
+        layout.addWidget(self.save_button)
+        layout.addSpacing(12)
+        layout.addWidget(QLabel("Edit text boxes"))
+        layout.addLayout(undo_row)
+        layout.addWidget(self.delete_button)
+        layout.addWidget(hint)
+        layout.addSpacing(12)
+        layout.addWidget(QLabel("Pages"))
+        layout.addWidget(self.page_list, stretch=1)
+        layout.addWidget(self.page_info)
+        return panel
+
+    def _build_right_panel(self) -> QWidget:
+        self.text_list = QListWidget()
+        self.text_list.setWordWrap(True)
+        self.text_list.currentRowChanged.connect(self.on_text_row_chosen)
+        texts = QWidget()
+        texts_layout = QVBoxLayout(texts)
+        texts_layout.setContentsMargins(0, 0, 0, 0)
+        texts_layout.addWidget(QLabel("Texts"))
+        texts_layout.addWidget(self.text_list)
+
+        self.console = QPlainTextEdit()
+        self.console.setReadOnly(True)
+        self.console.setMaximumBlockCount(5000)  # oldest lines dropped
+        self.console.setFont(QFont("Consolas", 9))
+
+        self.progress = QProgressBar()
+        self.progress.setFixedHeight(PROGRESS_HEIGHT)
+        self.progress.setStyleSheet(PROGRESS_STYLE)
+        self.progress.setFormat("%v / %m pages")
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.setFixedHeight(PROGRESS_HEIGHT)
+        self.cancel_button.clicked.connect(self.cancel_task)
+        self.progress_row = QWidget()  # shown only while a step runs
+        row = QHBoxLayout(self.progress_row)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(self.progress, stretch=1)  # takes the panel width, never more
+        row.addWidget(self.cancel_button)
+        self.progress_row.hide()
+
+        panel = QWidget()
+        panel.setMinimumWidth(RIGHT_MIN_WIDTH)
+        logs = QWidget()
+        logs_layout = QVBoxLayout(logs)
+        logs_layout.setContentsMargins(0, 0, 0, 0)
+        logs_layout.addWidget(QLabel("Logs"))
+        logs_layout.addWidget(self.console)
+
+        split = QSplitter(Qt.Orientation.Vertical)
+        split.addWidget(texts)
+        split.addWidget(logs)
+        split.setChildrenCollapsible(False)
+        split.setSizes([600, 300])
+
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.addWidget(split, stretch=1)
+        layout.addWidget(self.progress_row)
+        return panel
+
+    def _build_middle_panel(self) -> QWidget:
+        """Page canvas with its controls below it:
+        |<  <   [x] panel [x] bubble [x] sfx [x] text   Fit page   >  >|"""
+        icons = QStyle.StandardPixmap
+        self.nav_buttons: dict[str, QToolButton] = {}
+        for name, icon, tip, slot in (
+            ("first", icons.SP_MediaSkipBackward, "First page (Home)", lambda: self.go_to(0)),
+            ("previous", icons.SP_ArrowLeft, "Previous page (Left)", lambda: self.step(-1)),
+            ("next", icons.SP_ArrowRight, "Next page (Right)", lambda: self.step(1)),
+            ("last", icons.SP_MediaSkipForward, "Last page (End)", lambda: self.go_to(-1)),
+        ):
+            button = QToolButton()
+            button.setIcon(self.style().standardIcon(icon))
+            button.setIconSize(QSize(NAV_ICON_SIZE, NAV_ICON_SIZE))
+            button.setMinimumSize(NAV_ICON_SIZE + 16, NAV_ICON_SIZE + 12)
+            button.setToolTip(tip)
+            button.clicked.connect(slot)
+            self.nav_buttons[name] = button
+
+        self.kind_boxes: dict[str, QCheckBox] = {}
+        for kind in KINDS:
+            box = QCheckBox(kind)
+            box.setChecked(kind in VISIBLE_KINDS)
+            box.toggled.connect(self.update_visibility)
+            self.kind_boxes[kind] = box
+        fit = QPushButton("Fit page")
+        fit.setToolTip("Reset the zoom so the whole page fits the panel (F)")
+        fit.clicked.connect(self.view.fit)
+
+        controls = QHBoxLayout()
+        controls.setContentsMargins(6, 4, 6, 4)
+        controls.addWidget(self.nav_buttons["first"])
+        controls.addWidget(self.nav_buttons["previous"])
+        controls.addStretch(1)
+        for box in self.kind_boxes.values():
+            controls.addWidget(box)
+        controls.addSpacing(12)
+        controls.addWidget(fit)
+        controls.addStretch(1)
+        controls.addWidget(self.nav_buttons["next"])
+        controls.addWidget(self.nav_buttons["last"])
+
+        # No margin around the canvas: the panel width IS the canvas width,
+        # which `limit_splitter` relies on
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self.view, stretch=1)
+        layout.addLayout(controls)
+        return panel
+
+    # Chapter ------------------------------------------------------------------
+
+    def choose_chapter(self) -> None:
+        if self.busy or not self.maybe_save():
+            return
+        start = str(self.chapter.folder.parent) if self.chapter else str(config.ROOT_DIR)
+        folder = QFileDialog.getExistingDirectory(self, "Open chapter folder", start)
+        if folder:
+            self.open_chapter(Path(folder))
+
+    def open_chapter(self, folder: Path) -> None:
+        """Load the images of `folder`, with the regions of its saved JSON if
+        there is one."""
+        try:
+            chapter = Chapter(folder)
+            json_path = self.json_path(chapter)
+            if json_path.is_file():
+                saved = Chapter.load_json(json_path)
+                if saved.folder == chapter.folder:  # same name, other folder: ignore it
+                    chapter = saved
+                    log.info("Loaded regions from %s", json_path)
+        except Exception as exc:
+            log.error("Could not open %s: %s", folder, exc)
+            return
+        log.info("%s: %d page(s)", chapter.name, len(chapter.pages))
+        self.set_chapter(chapter)
+
+    def set_chapter(self, chapter: Chapter | None) -> None:
+        self.chapter = chapter
+        self.undo_stack.clear()
+        self.page_list.blockSignals(True)
+        self.page_list.clear()
+        for page in chapter.pages if chapter else []:
+            self.page_list.addItem(page.filename)
+        self.page_list.blockSignals(False)
+        self.update_title()
+        self.update_buttons()
+        self.update_nav_buttons()
+        if chapter and chapter.pages:
+            self.page_list.setCurrentRow(0)
+            self.show_page(0)
+        else:
+            self.view.clear_page()
+            self.update_counts(None)
+            self.update_text_list(None)
+            self.page_info.setText("No page in this folder." if chapter else
+                                   "Open a chapter folder to start (Ctrl+O).")
+
+    @staticmethod
+    def json_path(chapter: Chapter) -> Path:
+        return config.OUTPUT_DIR / f"{chapter.name}.json"
+
+    def save_chapter(self) -> bool:
+        if self.chapter is None or self.busy:
+            return False
+        path = self.json_path(self.chapter)
+        try:
+            self.chapter.save_json(path)
+        except OSError as exc:
+            log.error("Could not save %s: %s", path, exc)
+            return False
+        self.undo_stack.setClean()
+        log.info("Saved %s", path)
+        return True
+
+    def maybe_save(self) -> bool:
+        """Offer to save unsaved edits. False if the user cancels."""
+        if self.chapter is None or self.undo_stack.isClean():
+            return True
+        buttons = QMessageBox.StandardButton
+        answer = QMessageBox.question(
+            self, "Unsaved edits", f"Save the edits of {self.chapter.name}?",
+            buttons.Save | buttons.Discard | buttons.Cancel, buttons.Save,
+        )
+        if answer == buttons.Save:
+            return self.save_chapter()
+        return answer == buttons.Discard
+
+    def update_title(self, *_: object) -> None:
+        """Unsaved edits: "*" in the title ([*] placeholder, shown by Qt when
+        the window is modified) and a highlighted "Save *" button."""
+        dirty = self.chapter is not None and not self.undo_stack.isClean()
+        self.setWindowTitle(f"KomaPress - {self.chapter.name}[*]" if self.chapter else "KomaPress")
+        self.setWindowModified(dirty)
+        self.save_button.setText("Save *" if dirty else "Save")
+        self.save_button.setStyleSheet(SAVE_DIRTY_STYLE if dirty else "")
+
+    # Pages --------------------------------------------------------------------
+
+    @property
+    def current_page(self) -> Page | None:
+        row = self.page_list.currentRow()
+        if self.chapter is None or not 0 <= row < len(self.chapter.pages):
+            return None
+        return self.chapter.pages[row]
+
+    def show_page(self, index: int) -> None:
+        if self.chapter is None or not 0 <= index < len(self.chapter.pages):
+            return
+        page = self.chapter.pages[index]
+        try:
+            rgb = page.load_image()
+        except (OSError, ValueError) as exc:
+            self.view.clear_page()
+            self.update_counts(None)
+            self.update_text_list(None)
+            self.page_info.setText(f"{page.filename}: {exc}")
+            return
+        self.view.show_page(to_pixmap(rgb), page.elements)
+        self.update_counts(page)
+        self.update_visibility()
+        self.update_text_list(page)
+        self.limit_splitter()  # the new page may have another aspect ratio
+        self.page_info.setText(f"Page {index + 1} / {len(self.chapter.pages)}\n"
+                               f"{page.filename}  ({page.width}x{page.height})")
+
+    def step(self, delta: int) -> None:
+        row = self.page_list.currentRow() + delta
+        if 0 <= row < self.page_list.count():
+            self.page_list.setCurrentRow(row)
+
+    def go_to(self, row: int) -> None:
+        """Page `row`; negative counts from the end (-1 = last page)."""
+        count = self.page_list.count()
+        if count:
+            self.page_list.setCurrentRow(row % count)
+
+    def update_nav_buttons(self) -> None:
+        row, count = self.page_list.currentRow(), self.page_list.count()
+        for name in ("first", "previous"):
+            self.nav_buttons[name].setEnabled(row > 0)
+        for name in ("next", "last"):
+            self.nav_buttons[name].setEnabled(0 <= row < count - 1)
+
+    def update_visibility(self) -> None:
+        self.view.set_visible({kind: box.isChecked() for kind, box in self.kind_boxes.items()})
+
+    def update_counts(self, page: Page | None) -> None:
+        """Counts of the displayed page in the kind checkboxes."""
+        for kind, box in self.kind_boxes.items():
+            box.setText(f"{kind} ({len(page.of_kind(kind))})" if page else kind)
+
+    # Editing ------------------------------------------------------------------
+
+    def page_edited(self, page: Page, select: Element | None) -> None:
+        """Redraw `page` after an edit (called by the undo commands)."""
+        if self.chapter is None:
+            return
+        index = self.chapter.pages.index(page)
+        if index != self.page_list.currentRow():
+            self.page_list.setCurrentRow(index)  # undo / redo of an edit on another page
+        self.view.set_elements(page.elements, select=select)
+        self.update_counts(page)
+        self.update_visibility()
+        self.update_text_list(page)
+
+    def _push(self, command: EditCommand) -> None:
+        if not self.busy:
+            self.undo_stack.push(command)  # runs command.redo()
+
+    def on_box_drawn(self, box: QRectF) -> None:
+        page = self.current_page
+        if page is None:
+            return
+        self.kind_boxes[EDIT_KIND].setChecked(True)  # a new box must not be hidden
+        element = Element.from_box(EDIT_KIND, box.left(), box.top(), box.right(), box.bottom())
+        self._push(AddRegion(self.page_edited, page, element))
+
+    def on_region_moved(self, element: Element, dx: float, dy: float) -> None:
+        x1, y1, x2, y2 = element.bbox
+        self._push(ChangeRegion(
+            self.page_edited, self.current_page, element, f"move {element.kind}",
+            bbox=(x1 + dx, y1 + dy, x2 + dx, y2 + dy),
+            polygon=element.polygon + [dx, dy],  # keeps the shape
+        ))
+
+    def on_region_resized(self, element: Element, box: QRectF) -> None:
+        x1, y1, x2, y2 = box.left(), box.top(), box.right(), box.bottom()
+        self._push(ChangeRegion(
+            self.page_edited, self.current_page, element, f"resize {element.kind}",
+            bbox=(x1, y1, x2, y2), polygon=box_polygon(x1, y1, x2, y2),  # becomes a box
+        ))
+
+    def on_selection_changed(self, element: Element | None) -> None:
+        self.update_buttons()
+        row = self.text_rows.index(element) if element in self.text_rows else -1
+        self.text_list.blockSignals(True)  # not a click: don't select back
+        self.text_list.setCurrentRow(row)
+        self.text_list.blockSignals(False)
+
+    # Texts --------------------------------------------------------------------
+
+    def update_text_list(self, page: Page | None) -> None:
+        """One row per text box of the page: "n. text", greyed when not read."""
+        self.text_rows = page.of_kind(EDIT_KIND) if page else []
+        self.text_list.blockSignals(True)
+        self.text_list.clear()
+        for n, e in enumerate(self.text_rows, start=1):
+            item = QListWidgetItem(f"{n}. {e.text}" if e.text else
+                                   f"{n}. (empty)" if e.text == "" else f"{n}. (not read)")
+            if not e.text:
+                item.setForeground(NO_TEXT_COLOR)
+            self.text_list.addItem(item)
+        selected = self.view.selected
+        self.text_list.setCurrentRow(self.text_rows.index(selected) if selected in self.text_rows else -1)
+        self.text_list.blockSignals(False)
+
+    def on_text_row_chosen(self, row: int) -> None:
+        if 0 <= row < len(self.text_rows):
+            self.kind_boxes[EDIT_KIND].setChecked(True)  # hidden boxes can't be selected
+            self.view.select(self.text_rows[row])
+
+    def delete_selected(self) -> None:
+        element = self.view.selected
+        if element is not None:
+            self._push(DeleteRegion(self.page_edited, self.current_page, element))
+
+    def undo(self) -> None:
+        if not self.busy:
+            self.undo_stack.undo()
+
+    def redo(self) -> None:
+        if not self.busy:
+            self.undo_stack.redo()
+
+    # Steps (detection, OCR) ----------------------------------------------------
+
+    @property
+    def busy(self) -> bool:
+        return self.worker is not None
+
+    def update_buttons(self, *_: object) -> None:
+        has_pages = bool(self.chapter and self.chapter.pages)
+        idle = not self.busy
+        self.open_button.setEnabled(idle)
+        self.detect_button.setEnabled(has_pages and idle)
+        self.ocr_button.setEnabled(has_pages and idle)
+        self.scope_box.setEnabled(has_pages and idle)
+        self.save_button.setEnabled(self.chapter is not None and idle)
+        self.undo_button.setEnabled(idle and self.undo_stack.canUndo())
+        self.redo_button.setEnabled(idle and self.undo_stack.canRedo())
+        self.delete_button.setEnabled(idle and self.view.selected is not None)
+        self.view.set_editable(idle)
+
+    def _model_loader(self, name: str, load: Callable[[], Any]) -> Callable[[], Any]:
+        """Called in the worker thread: loads the step's model once."""
+        def get() -> Any:
+            if name not in self.models:
+                log.info("Loading the %s model...", name)
+                self.models[name] = load()
+            return self.models[name]
+        return get
+
+    def _targets(self) -> list[tuple[int, Page]]:
+        pages = self.chapter.pages if self.chapter else []
+        if self.scope_box.currentText() == "Current page":
+            row = self.page_list.currentRow()
+            return [(row, pages[row])] if 0 <= row < len(pages) else []
+        return list(enumerate(pages))
+
+    def start_detection(self) -> None:
+        # A detection run replaces the region list of each page
+        snapshot = lambda pages: [(p, p, "elements", p.elements) for p in pages]
+        self._start_step("detection", load_detector, detect_pages, snapshot)
+
+    def start_ocr(self) -> None:
+        # An OCR run replaces the text of each text box
+        snapshot = lambda pages: [(p, e, "text", e.text) for p in pages for e in p.of_kind(EDIT_KIND)]
+        self._start_step("OCR", load_ocr, ocr_pages, snapshot)
+
+    def _start_step(
+        self,
+        name: str,
+        load: Callable[[], Any],
+        job: Job,
+        snapshot: Callable[[list[Page]], list[tuple[Page, object, str, Any]]],
+    ) -> None:
+        """Run `job` on the targeted pages in the background. `snapshot` lists
+        the values the run may change, so that the run can be undone."""
+        targets = self._targets()
+        if self.busy or not targets:
+            return
+        self.before_run = snapshot([page for _, page in targets])
+        self.n_done = 0
+        self.progress.setRange(0, len(targets))
+        self.progress.setValue(0)
+        self.cancel_button.setEnabled(True)
+        self.progress_row.show()
+
+        self.worker = PageWorker(name, self._model_loader(name, load), job, targets)
+        self.worker.page_done.connect(self.on_page_done)
+        self.worker.finished.connect(self.on_step_finished)
+        self.update_buttons()
+        log.info("%s: %d page(s)...", name[0].upper() + name[1:], len(targets))  # "OCR", "Detection"
+        self.worker.start()
+
+    def on_page_done(self, index: int) -> None:
+        self.n_done += 1
+        self.progress.setValue(self.n_done)
+        if index == self.page_list.currentRow():
+            self.show_page(index)  # redraw with the new regions / texts
+
+    def cancel_task(self) -> None:
+        if self.worker is not None:
+            self.worker.requestInterruption()
+            self.cancel_button.setEnabled(False)
+            log.info("Cancelling after the current page...")
+
+    def on_step_finished(self) -> None:
+        if self.worker is None:  # already handled by closeEvent
+            return
+        name = self.worker.name
+        self.worker.deleteLater()
+        self.worker = None
+        self.progress_row.hide()
+        self.update_buttons()
+        # Record what the run changed (finished pages only) as one undo step.
+        # Not saved: the chapter is marked unsaved like after an edit.
+        changes: list[Change] = [
+            (page, obj, attr, old, getattr(obj, attr))
+            for page, obj, attr, old in self.before_run
+            if getattr(obj, attr) != old  # lists of regions compare by identity
+        ]
+        self.before_run = []
+        if changes:
+            n_pages = len({page for page, *_ in changes})
+            self.undo_stack.push(StepRun(self.pages_changed, f"{name} ({n_pages} page(s))", changes))
+            log.info("%s changed %d page(s): not saved yet, Ctrl+Z undoes the whole run",
+                     name[0].upper() + name[1:], n_pages)
+
+    def pages_changed(self, pages: list[Page]) -> None:
+        """Redraw after undo / redo of a run (stays on the current page)."""
+        page = self.current_page
+        if page in pages:
+            self.view.set_elements(page.elements)
+            self.update_counts(page)
+            self.update_visibility()
+            self.update_text_list(page)
+
+    # Logs ---------------------------------------------------------------------
+
+    def append_log(self, level: int, line: str) -> None:
+        color = LOG_COLORS.get(level)
+        if color:
+            self.console.appendHtml(  # pre: keep spaces as typed, like plain lines
+                f'<span style="color:{color}; white-space:pre-wrap">{html.escape(line)}</span>')
+        else:
+            self.console.appendPlainText(line)
+
+    # Layout -------------------------------------------------------------------
+
+    def limit_splitter(self, _pos: int = 0, handle: int = 0) -> None:
+        """Keep the canvas at least as wide as the fitted page at full height
+        (`PageCanvas.width_for_full_height`). The side panels give way, down
+        to their minimum width: the one next to the dragged separator first
+        (handle 1 = left, 2 = right), the console first otherwise.
+        Only the separators are limited, never the window size."""
+        needed = self.view.width_for_full_height()
+        if needed is None:
+            return
+        left, middle, right = self.splitter.sizes()
+        deficit = needed - middle
+        if deficit <= 0:
+            return
+        sizes = {"left": left, "right": right}
+        minimum = {"left": LEFT_MIN_WIDTH, "right": RIGHT_MIN_WIDTH}
+        for side in (("left", "right") if handle == 1 else ("right", "left")):
+            give = max(0, min(deficit, sizes[side] - minimum[side]))
+            sizes[side] -= give
+            middle += give
+            deficit -= give
+        if (sizes["left"], sizes["right"]) != (left, right):
+            self.splitter.setSizes([sizes["left"], middle, sizes["right"]])
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.limit_splitter()  # a taller window needs a wider page view
+
+    def closeEvent(self, event) -> None:
+        if self.worker is not None:  # stop after the current page / batch
+            self.worker.requestInterruption()
+            self.worker.wait()
+            self.on_step_finished()  # records what it did: offered to save below
+        if not self.maybe_save():
+            event.ignore()
+            return
+        log.removeHandler(self.log_handler)
+        super().closeEvent(event)
+
+
+def run_gui() -> int:
+    app = QApplication.instance() or QApplication(sys.argv)
+    window = MainWindow()
+    # Minimum size when un-maximized / resized, capped to the screen (high
+    # display scaling can leave less than MIN_WINDOW_SIZE logical pixels)
+    screen = app.primaryScreen().availableGeometry()
+    window.setMinimumSize(min(MIN_WINDOW_SIZE[0], screen.width()), min(MIN_WINDOW_SIZE[1], screen.height()))
+    window.showMaximized()  # fills the screen's available area (taskbar excluded)
+    return app.exec()

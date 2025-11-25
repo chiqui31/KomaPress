@@ -17,19 +17,28 @@ import numpy as np
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 
 
-@dataclass
+@dataclass(eq=False)  # compared by identity: two equal boxes are still two regions
 class Element:
     kind: str                                # "panel", "bubble", "text" or "sfx"
     conf: float
     bbox: tuple[float, float, float, float]  # x1, y1, x2, y2
     polygon: np.ndarray                      # (N, 2) float32
+    source: str = "model"                    # "model" (detected) or "user" (drawn / edited)
+    text: str | None = None                  # OCR result (None: not read yet)
+
+    @classmethod
+    def from_box(cls, kind: str, x1: float, y1: float, x2: float, y2: float) -> Element:
+        """Rectangle drawn by the user (confidence 1.0)."""
+        return cls(kind, 1.0, (x1, y1, x2, y2), box_polygon(x1, y1, x2, y2), source="user")
 
     def to_dict(self) -> dict:
         return {
             "kind": self.kind,
             "conf": round(self.conf, 4),
+            "source": self.source,
             "bbox": [round(v, 1) for v in self.bbox],
             "polygon": np.round(self.polygon, 1).tolist(),
+            "text": self.text,
         }
 
     @classmethod
@@ -39,7 +48,14 @@ class Element:
             conf=data["conf"],
             bbox=tuple(data["bbox"]),
             polygon=np.asarray(data["polygon"], np.float32),
+            source=data.get("source", "model"),  # files saved before editing existed
+            text=data.get("text"),
         )
+
+
+def box_polygon(x1: float, y1: float, x2: float, y2: float) -> np.ndarray:
+    """Corners of an axis-aligned box, clockwise from top-left."""
+    return np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], np.float32)
 
 
 class Page:
@@ -56,15 +72,17 @@ class Page:
     def of_kind(self, kind: str) -> list[Element]:
         return [e for e in self.elements if e.kind == kind]
 
-    def load_image(self) -> np.ndarray:
-        """RGB pixels of the page. `fromfile` + `imdecode` instead of `imread`
-        so that non-ASCII paths work."""
+    def load_image(self, gray: bool = False) -> np.ndarray:
+        """Pixels of the page: RGB, or one channel if `gray` (decoded directly
+        as grayscale, cheaper than converting). `fromfile` + `imdecode`
+        instead of `imread` so that non-ASCII paths work."""
         data = np.fromfile(str(self.path), dtype=np.uint8)
-        image = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
+        flags = cv2.IMREAD_GRAYSCALE if gray else cv2.IMREAD_COLOR
+        image = cv2.imdecode(data, flags) if data.size else None
         if image is None:
             raise ValueError(f"Could not decode image: '{self.path}'")
         self.height, self.width = image.shape[:2]
-        return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        return image if gray else cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
 
 class Chapter:
