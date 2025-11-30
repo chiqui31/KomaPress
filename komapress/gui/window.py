@@ -43,7 +43,7 @@ from PySide6.QtWidgets import (
 )
 
 from komapress import config
-from komapress.core.chapter import Chapter, Element, Page, box_polygon
+from komapress.core.chapter import Chapter, Element, Page, box_polygon, polygon_bounds
 from komapress.gui.canvas import KINDS, PageCanvas, to_pixmap
 from komapress.gui.edits import AddRegion, Change, ChangeRegion, DeleteRegion, EditCommand, StepRun
 from komapress.gui.worker import Job, PageWorker
@@ -68,7 +68,8 @@ EDIT_KIND = "text"           # the only kind that can be drawn / edited (boxes o
                              # meaningless for bubbles and sfx, rarely rectangular)
 VISIBLE_KINDS = {"text"}     # kinds shown when the app opens
 EDIT_HINT = ("Drag: new text box. Click a text box: select it, drag it to move it, "
-             "its handles to resize it. Pan: middle button or Space + drag.")
+             "its handles to resize it, the round handle to rotate it (Shift: 15° steps). "
+             "Pan: middle button or Space + drag.")
 SAVE_DIRTY_STYLE = "QPushButton { font-weight: bold; color: #c62828; }"
 NO_TEXT_COLOR = QColor(150, 150, 150)  # text list: box not read yet
 
@@ -120,6 +121,7 @@ class MainWindow(QMainWindow):
         self.view.box_drawn.connect(self.on_box_drawn)
         self.view.region_moved.connect(self.on_region_moved)
         self.view.region_resized.connect(self.on_region_resized)
+        self.view.region_rotated.connect(self.on_region_rotated)
 
         self.splitter = QSplitter()
         self.splitter.addWidget(self._build_left_panel())
@@ -497,11 +499,19 @@ class MainWindow(QMainWindow):
             polygon=element.polygon + [dx, dy],  # keeps the shape
         ))
 
-    def on_region_resized(self, element: Element, box: QRectF) -> None:
-        x1, y1, x2, y2 = box.left(), box.top(), box.right(), box.bottom()
+    def on_region_resized(self, element: Element, frame: QRectF) -> None:
+        polygon = box_polygon(frame.left(), frame.top(), frame.right(), frame.bottom(),
+                              element.angle)  # becomes a box
         self._push(ChangeRegion(
             self.page_edited, self.current_page, element, f"resize {element.kind}",
-            bbox=(x1, y1, x2, y2), polygon=box_polygon(x1, y1, x2, y2),  # becomes a box
+            bbox=polygon_bounds(polygon), polygon=polygon,
+        ))
+
+    def on_region_rotated(self, element: Element, angle: float) -> None:
+        polygon = box_polygon(*element.frame, angle)  # becomes a box
+        self._push(ChangeRegion(
+            self.page_edited, self.current_page, element, f"rotate {element.kind}",
+            bbox=polygon_bounds(polygon), polygon=polygon, angle=angle,
         ))
 
     def on_selection_changed(self, element: Element | None) -> None:

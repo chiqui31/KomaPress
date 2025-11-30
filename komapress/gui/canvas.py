@@ -9,7 +9,9 @@
     drag                          draw a new box, over other regions too
                                   (panels cover most of the page)
     drag the selected region      move it
-    drag a handle                 resize the selected region (it becomes a box)
+    drag a handle                 resize the selected region (it becomes a box),
+                                  along its own sides when it is rotated
+    drag the round handle         rotate it around its center (+ Shift: 15° steps)
     Escape                        deselect
 Hovering a region highlights it and shows its confidence (the color gives its
 kind).
@@ -26,6 +28,12 @@ the bottom, one polygon item per element above it, one hover label on top.
 Items are grouped by kind so that a checkbox shows / hides a whole kind in
 one call. Selection handles are painted over the scene in screen pixels
 (`drawForeground`), so they keep their size at any zoom.
+
+[Rotation]
+A region's box is its `frame` (box before rotation, page pixels) + its
+`angle` (degrees, clockwise around the frame center): `_rotation` maps the
+frame to the page. Resizing moves the handle's sides in the frame, then puts
+the new frame back so that the opposite side stays in place.
 """
 
 from __future__ import annotations
@@ -36,7 +44,7 @@ from dataclasses import dataclass
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
-    QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
+    QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QTransform,
 )
 from PySide6.QtWidgets import (
     QApplication, QGraphicsItem, QGraphicsPixmapItem, QGraphicsPolygonItem, QGraphicsRectItem,
@@ -61,18 +69,21 @@ MIN_ZOOM, MAX_ZOOM = 0.05, 20.0
 FIT_MARGIN = 16          # screen pixels around a fitted page
 HANDLE_SIZE = 9          # selection handles, screen pixels
 MIN_BOX_SIZE = 6         # smallest box that can be drawn / resized, screen pixels
+ROTATE_HANDLE_GAP = 24   # rotation handle: distance above the top side, screen pixels
+ROTATE_SNAP = 15         # degrees, rotation steps with Shift
 
 # Resize handles: name -> (x, y) position on the box, 0 = left / top, 1 = right / bottom
 HANDLES = {
     "tl": (0, 0), "t": (0.5, 0), "tr": (1, 0), "r": (1, 0.5),
     "br": (1, 1), "b": (0.5, 1), "bl": (0, 1), "l": (0, 0.5),
 }
-HANDLE_CURSORS = {
-    "tl": Qt.CursorShape.SizeFDiagCursor, "br": Qt.CursorShape.SizeFDiagCursor,
-    "tr": Qt.CursorShape.SizeBDiagCursor, "bl": Qt.CursorShape.SizeBDiagCursor,
-    "t": Qt.CursorShape.SizeVerCursor, "b": Qt.CursorShape.SizeVerCursor,
-    "l": Qt.CursorShape.SizeHorCursor, "r": Qt.CursorShape.SizeHorCursor,
-}
+# Direction of each handle from the box center (degrees, clockwise from "right"),
+# turned with the box to pick its cursor
+HANDLE_DIRECTIONS = {"r": 0, "br": 45, "b": 90, "bl": 135, "l": 180, "tl": 225, "t": 270, "tr": 315}
+RESIZE_CURSORS = (  # per 45° step, modulo 180°
+    Qt.CursorShape.SizeHorCursor, Qt.CursorShape.SizeFDiagCursor,
+    Qt.CursorShape.SizeVerCursor, Qt.CursorShape.SizeBDiagCursor,
+)
 
 
 def to_pixmap(rgb: np.ndarray) -> QPixmap:
@@ -85,6 +96,17 @@ def to_pixmap(rgb: np.ndarray) -> QPixmap:
 
 def to_qpolygon(polygon: np.ndarray) -> QPolygonF:
     return QPolygonF([QPointF(float(x), float(y)) for x, y in polygon])
+
+
+def _rotation(frame: QRectF, angle: float) -> QTransform:
+    """Frame -> page: rotation by `angle` degrees around the frame center."""
+    c = frame.center()
+    return QTransform().translate(c.x(), c.y()).rotate(angle).translate(-c.x(), -c.y())
+
+
+def _box(frame: QRectF, angle: float) -> QPolygonF:
+    """Corners of the rotated box, page pixels."""
+    return _rotation(frame, angle).map(QPolygonF(frame))
 
 
 # ------------------------------------------------------------------------------
@@ -129,20 +151,23 @@ class OutlinedText(QGraphicsItem):
 @dataclass
 class _Drag:
     """Mouse drag in progress (left button, or middle button for "pan")."""
-    mode: str                         # "pan", "move", "resize" or "draw"
+    mode: str                         # "pan", "move", "resize", "rotate" or "draw"
     start: QPointF                    # scene position (view position for "pan")
-    element: Element | None = None    # moved / resized region, or region clicked
-                                      # when "draw" ends up being a simple click
+    element: Element | None = None    # moved / resized / rotated region, or region
+                                      # clicked when "draw" ends up being a simple click
     origin: QPolygonF | None = None   # its outline when the drag started
     handle: str = ""                  # resize handle name
     started: bool = False             # mouse went past the drag distance
+    frame: QRectF | None = None       # its frame and angle now (preview; see
+    angle: float = 0.0                # [Rotation]), updated while dragging
 
 
 class PageCanvas(QGraphicsView):
     selection_changed = Signal(object)        # Element | None
     box_drawn = Signal(QRectF)                # new box, page pixels
     region_moved = Signal(object, float, float)   # element, dx, dy
-    region_resized = Signal(object, QRectF)       # element, new box
+    region_resized = Signal(object, QRectF)       # element, new frame (angle unchanged)
+    region_rotated = Signal(object, float)        # element, new angle
 
     def __init__(self, editable_kinds: set[str] | None = None) -> None:
         super().__init__()
@@ -309,17 +334,34 @@ class PageCanvas(QGraphicsView):
         area = lambda it: it.boundingRect().width() * it.boundingRect().height()
         return min(hits, key=area, default=None)
 
-    def _handle_rects(self) -> dict[str, QRectF]:
-        """Handles of the selected region, in viewport pixels."""
+    def _selected_box(self) -> tuple[QRectF, float]:
+        """Frame and angle of the selected region (of its preview while dragging)."""
+        drag = self.drag
+        if drag is not None and drag.started and drag.element is self.selected and drag.frame is not None:
+            return drag.frame, drag.angle
+        x1, y1, x2, y2 = self.selected.frame
+        return QRectF(QPointF(x1, y1), QPointF(x2, y2)), self.selected.angle
+
+    def _handle_points(self) -> dict[str, QPointF]:
+        """Handle centers of the selected region, viewport pixels: the 8 resize
+        handles, then "rotate" above the top side."""
         if self.selected is None:
             return {}
-        box = self.mapFromScene(self.items_by_element[self.selected].polygon().boundingRect()).boundingRect()
-        half = HANDLE_SIZE / 2
-        return {
-            name: QRectF(box.left() + fx * box.width() - half, box.top() + fy * box.height() - half,
-                         HANDLE_SIZE, HANDLE_SIZE)
+        frame, angle = self._selected_box()
+        to_page = _rotation(frame, angle)
+        points = {
+            name: QPointF(self.mapFromScene(to_page.map(
+                QPointF(frame.left() + fx * frame.width(), frame.top() + fy * frame.height()))))
             for name, (fx, fy) in HANDLES.items()
         }
+        a = math.radians(angle)  # the view only scales: "up" on the box = (sin, -cos) on screen
+        points["rotate"] = points["t"] + QPointF(math.sin(a), -math.cos(a)) * ROTATE_HANDLE_GAP
+        return points
+
+    def _handle_rects(self) -> dict[str, QRectF]:
+        half = HANDLE_SIZE / 2
+        return {name: QRectF(p.x() - half, p.y() - half, HANDLE_SIZE, HANDLE_SIZE)
+                for name, p in self._handle_points().items()}
 
     def _handle_at(self, view_pos: QPointF) -> str:
         for name, rect in self._handle_rects().items():
@@ -328,17 +370,22 @@ class PageCanvas(QGraphicsView):
         return ""
 
     def drawForeground(self, painter: QPainter, rect: QRectF) -> None:
-        """Selection handles: white squares with the region's color, screen-sized."""
+        """Selection handles: white squares with the region's color, screen-sized,
+        and a round rotation handle on a stem above the top side."""
         handles = self._handle_rects()
         if not handles:
             return
         color = self.items_by_element[self.selected].pen().color()
         painter.save()
         painter.resetTransform()  # viewport pixels
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(QPen(color, 1.5))
         painter.setBrush(QColor(255, 255, 255))
+        rotate = handles.pop("rotate")
+        painter.drawLine(handles["t"].center(), rotate.center())
         for r in handles.values():
             painter.drawRect(r)
+        painter.drawEllipse(rotate.adjusted(-1, -1, 1, 1))
         painter.restore()
 
     # Mouse --------------------------------------------------------------------
@@ -358,12 +405,16 @@ class PageCanvas(QGraphicsView):
         handle = self._handle_at(pos)
         if handle:
             item = self.items_by_element[self.selected]
-            self.drag = _Drag("resize", scene_pos, self.selected, item.polygon(), handle)
+            frame, angle = self._selected_box()
+            mode = "rotate" if handle == "rotate" else "resize"
+            self.drag = _Drag(mode, scene_pos, self.selected, item.polygon(), handle,
+                              frame=frame, angle=angle)
             return
         item = self._region_at(scene_pos, editable=True)
         clicked = self.elements[item] if item is not None else None
         if clicked is not None and clicked is self.selected:
-            self.drag = _Drag("move", scene_pos, clicked, item.polygon())
+            frame, angle = self._selected_box()
+            self.drag = _Drag("move", scene_pos, clicked, item.polygon(), frame=frame, angle=angle)
         elif self.page_rect.contains(scene_pos):
             self.drag = _Drag("draw", scene_pos, clicked)  # click = select `clicked`
         else:
@@ -393,10 +444,25 @@ class PageCanvas(QGraphicsView):
         if drag.mode == "move":
             item = self.items_by_element[drag.element]
             dx, dy = self._clamped_move(drag.origin.boundingRect(), scene_pos - drag.start)
+            x1, y1, x2, y2 = drag.element.frame
+            drag.frame = QRectF(QPointF(x1 + dx, y1 + dy), QPointF(x2 + dx, y2 + dy))
             item.setPolygon(drag.origin.translated(dx, dy))
         elif drag.mode == "resize":
             item = self.items_by_element[drag.element]
-            item.setPolygon(QPolygonF(self._resized(drag.origin.boundingRect(), drag.handle, scene_pos)))
+            x1, y1, x2, y2 = drag.element.frame
+            frame = QRectF(QPointF(x1, y1), QPointF(x2, y2))
+            drag.frame = self._resized(frame, drag.angle, drag.handle, scene_pos)
+            item.setPolygon(_box(drag.frame, drag.angle))
+        elif drag.mode == "rotate":
+            item = self.items_by_element[drag.element]
+            c = drag.frame.center()
+            turned = math.degrees(math.atan2(scene_pos.y() - c.y(), scene_pos.x() - c.x())
+                                  - math.atan2(drag.start.y() - c.y(), drag.start.x() - c.x()))
+            angle = drag.element.angle + turned
+            if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                angle = round(angle / ROTATE_SNAP) * ROTATE_SNAP
+            drag.angle = (angle + 180) % 360 - 180  # -180 <= angle < 180
+            item.setPolygon(_box(drag.frame, drag.angle))
         elif drag.mode == "draw":
             self.draw_preview.setPen(self._pen(QColor(255, 255, 255), LINE_WIDTH))
             self.draw_preview.setRect(QRectF(drag.start, self._clamped(scene_pos)).normalized())
@@ -423,11 +489,14 @@ class PageCanvas(QGraphicsView):
                 self.region_moved.emit(drag.element, moved.x(), moved.y())
         elif drag.mode == "resize":
             item = self.items_by_element[drag.element]
-            box = item.polygon().boundingRect()
-            if box.width() >= min_size and box.height() >= min_size and box != drag.origin.boundingRect():
+            box = drag.frame
+            if box.width() >= min_size and box.height() >= min_size and item.polygon() != drag.origin:
                 self.region_resized.emit(drag.element, box)
             else:
                 item.setPolygon(drag.origin)  # too small: cancel
+        elif drag.mode == "rotate":
+            if drag.angle != drag.element.angle:
+                self.region_rotated.emit(drag.element, drag.angle)
         elif drag.mode == "draw":
             box = self.draw_preview.rect()
             self.draw_preview.hide()
@@ -446,7 +515,7 @@ class PageCanvas(QGraphicsView):
         elif not self.editable or self.page_rect.isEmpty():
             shape = Qt.CursorShape.ArrowCursor
         elif handle := self._handle_at(pos):
-            shape = HANDLE_CURSORS[handle]
+            shape = self._handle_cursor(handle)
         elif item is not None and self.elements[item] is self.selected:
             shape = Qt.CursorShape.SizeAllCursor  # drag moves it
         elif self.page_rect.contains(scene_pos):
@@ -454,6 +523,13 @@ class PageCanvas(QGraphicsView):
         else:
             shape = Qt.CursorShape.ArrowCursor
         self.viewport().setCursor(shape)
+
+    def _handle_cursor(self, handle: str) -> Qt.CursorShape:
+        if handle == "rotate":
+            return Qt.CursorShape.PointingHandCursor  # Qt has no rotation cursor
+        _frame, angle = self._selected_box()
+        step = round((HANDLE_DIRECTIONS[handle] + angle) / 45)
+        return RESIZE_CURSORS[step % 4]
 
     def leaveEvent(self, event) -> None:
         super().leaveEvent(event)
@@ -473,10 +549,12 @@ class PageCanvas(QGraphicsView):
         dy = min(max(delta.y(), r.top() - box.top()), r.bottom() - box.bottom())
         return dx, dy
 
-    def _resized(self, box: QRectF, handle: str, p: QPointF) -> QRectF:
-        """`box` with the sides of `handle` moved to `p` (inside the page)."""
-        p = self._clamped(p)
-        x1, y1, x2, y2 = box.left(), box.top(), box.right(), box.bottom()
+    def _resized(self, frame: QRectF, angle: float, handle: str, p: QPointF) -> QRectF:
+        """`frame` with the sides of `handle` moved to `p` (inside the page),
+        along the box's own sides when it is rotated (see [Rotation])."""
+        to_page = _rotation(frame, angle)
+        p = to_page.inverted()[0].map(self._clamped(p))  # in the frame
+        x1, y1, x2, y2 = frame.left(), frame.top(), frame.right(), frame.bottom()
         if handle in ("tl", "l", "bl"):
             x1 = p.x()
         if handle in ("tr", "r", "br"):
@@ -485,7 +563,9 @@ class PageCanvas(QGraphicsView):
             y1 = p.y()
         if handle in ("bl", "b", "br"):
             y2 = p.y()
-        return QRectF(QPointF(x1, y1), QPointF(x2, y2)).normalized()
+        box = QRectF(QPointF(x1, y1), QPointF(x2, y2)).normalized()
+        box.moveCenter(to_page.map(box.center()))  # rotated around the old center
+        return box
 
     # Keys ---------------------------------------------------------------------
 

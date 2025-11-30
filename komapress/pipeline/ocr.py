@@ -2,8 +2,10 @@
 
 [Crops]
 Axis-aligned box of each text region, CROP_MARGIN pixels wider on each side,
-cut from the page decoded at true resolution in grayscale. A box too small to
-be read (MIN_CROP_LONG / MIN_CROP_SHORT) gets an empty text.
+cut from the page decoded at true resolution in grayscale. A rotated box is
+straightened instead (`warpAffine` of its frame, pixels outside the page
+repeat the border). A box too small to be read (MIN_CROP_LONG /
+MIN_CROP_SHORT) gets an empty text.
 
 [Batching]
 Crops of several pages share a batch (OCR_BATCH_SIZE boxes per model call), so
@@ -20,6 +22,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Sequence
 
+import cv2
 import numpy as np
 
 from komapress import config
@@ -47,6 +50,9 @@ def crop_texts(page: Page) -> list[tuple[Element, np.ndarray | None]]:
     h, w = gray.shape
     crops: list[tuple[Element, np.ndarray | None]] = []
     for e in page.of_kind("text"):
+        if e.angle:
+            crops.append((e, _straightened(gray, e)))
+            continue
         x1, y1 = math.floor(e.bbox[0]), math.floor(e.bbox[1])
         x2, y2 = math.ceil(e.bbox[2]), math.ceil(e.bbox[3])
         bw, bh = x2 - x1, y2 - y1
@@ -57,6 +63,25 @@ def crop_texts(page: Page) -> list[tuple[Element, np.ndarray | None]]:
         x2, y2 = min(x2 + CROP_MARGIN, w), min(y2 + CROP_MARGIN, h)
         crops.append((e, gray[y1:y2, x1:x2].copy()))  # copy: the page is dropped after
     return crops
+
+
+def _straightened(gray: np.ndarray, e: Element) -> np.ndarray | None:
+    """Rotated box `e` cut out upright (None if too small to be read)."""
+    x1, y1, x2, y2 = e.frame
+    bw, bh = x2 - x1, y2 - y1
+    if max(bw, bh) < MIN_CROP_LONG or min(bw, bh) < MIN_CROP_SHORT:
+        return None
+    w, h = math.ceil(bw) + 2 * CROP_MARGIN, math.ceil(bh) + 2 * CROP_MARGIN
+    a = math.radians(e.angle)
+    cos, sin = math.cos(a), math.sin(a)
+    cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+    # crop pixel (u, v) -> page: rotate (u - w/2, v - h/2) by the angle, around the box center
+    to_page = np.array([
+        [cos, -sin, cx - cos * w / 2 + sin * h / 2],
+        [sin, cos, cy - sin * w / 2 - cos * h / 2],
+    ])
+    return cv2.warpAffine(gray, to_page, (w, h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                          borderMode=cv2.BORDER_REPLICATE)
 
 
 @dataclass(eq=False)

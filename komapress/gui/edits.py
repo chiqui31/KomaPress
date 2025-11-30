@@ -55,7 +55,7 @@ class DeleteRegion(EditCommand):
 class ChangeRegion(EditCommand):
     """New geometry for a region: it becomes a "user" region and loses its OCR
     text, which no longer matches the box (undo brings both back)."""
-    FIELDS = ("bbox", "polygon", "source", "text")
+    FIELDS = ("bbox", "polygon", "angle", "source", "text")
 
     def __init__(self, on_done: OnDone, page: Page, element: Element, text: str, **new) -> None:
         super().__init__(on_done, page, text)

@@ -2,11 +2,18 @@
 elements) and `Chapter` (ordered pages of a folder), plus JSON save / load.
 
 Coordinates are pixels of the original image file.
+
+[Rotated boxes]
+A region rotated by the user has an `angle` (degrees, clockwise on screen,
+around its center): its polygon is then the 4 corners of its box, rotated,
+and `bbox` stays the axis-aligned bounds of the polygon. `frame` gives the box
+before rotation (what resizing and the OCR crop work with).
 """
 
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,11 +32,22 @@ class Element:
     polygon: np.ndarray                      # (N, 2) float32
     source: str = "model"                    # "model" (detected) or "user" (drawn / edited)
     text: str | None = None                  # OCR result (None: not read yet)
+    angle: float = 0.0                       # rotation, degrees clockwise (0: not rotated)
 
     @classmethod
     def from_box(cls, kind: str, x1: float, y1: float, x2: float, y2: float) -> Element:
         """Rectangle drawn by the user (confidence 1.0)."""
         return cls(kind, 1.0, (x1, y1, x2, y2), box_polygon(x1, y1, x2, y2), source="user")
+
+    @property
+    def frame(self) -> tuple[float, float, float, float]:
+        """x1, y1, x2, y2 of the box before rotation (= `bbox` if not rotated)."""
+        if not self.angle:
+            return self.bbox
+        tl, tr, _br, bl = self.polygon.astype(np.float64)  # corners from `box_polygon`
+        w, h = float(np.linalg.norm(tr - tl)), float(np.linalg.norm(bl - tl))
+        cx, cy = (float(v) for v in self.polygon.mean(axis=0, dtype=np.float64))
+        return cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2
 
     def to_dict(self) -> dict:
         return {
@@ -39,6 +57,7 @@ class Element:
             "bbox": [round(v, 1) for v in self.bbox],
             "polygon": np.round(self.polygon, 1).tolist(),
             "text": self.text,
+            "angle": round(self.angle, 2),
         }
 
     @classmethod
@@ -50,12 +69,26 @@ class Element:
             polygon=np.asarray(data["polygon"], np.float32),
             source=data.get("source", "model"),  # files saved before editing existed
             text=data.get("text"),
+            angle=data.get("angle", 0.0),
         )
 
 
-def box_polygon(x1: float, y1: float, x2: float, y2: float) -> np.ndarray:
-    """Corners of an axis-aligned box, clockwise from top-left."""
-    return np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], np.float32)
+def box_polygon(x1: float, y1: float, x2: float, y2: float, angle: float = 0.0) -> np.ndarray:
+    """Corners of a box, clockwise from top-left, rotated by `angle` degrees
+    (clockwise on screen) around its center."""
+    corners = np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], np.float64)
+    if angle:
+        center = corners.mean(axis=0)
+        a = math.radians(angle)
+        rotation = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]])
+        corners = (corners - center) @ rotation.T + center
+    return corners.astype(np.float32)
+
+
+def polygon_bounds(polygon: np.ndarray) -> tuple[float, float, float, float]:
+    """x1, y1, x2, y2 of the axis-aligned box around `polygon`."""
+    (x1, y1), (x2, y2) = polygon.min(axis=0), polygon.max(axis=0)
+    return float(x1), float(y1), float(x2), float(y2)
 
 
 class Page:
