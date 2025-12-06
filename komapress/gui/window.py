@@ -19,11 +19,11 @@ also when cancelled: it holds the finished pages) and is not saved by itself.
 
 [Editing]
 Text boxes only (EDIT_KIND): other kinds are shown, never edited. Every edit
-is an undoable command (`QUndoStack`): add, delete, move, resize. Undo / redo
+is an undoable command (`QUndoStack`): add, delete, move, resize, rotate. Undo / redo
 may switch to the page the edit belongs to. An edited region becomes a "user"
 region. Unsaved edits are signalled on the Save button and in the title (*),
 and offered to be saved before opening another chapter or closing.
-Moving or resizing a box clears its OCR text.
+Moving, resizing or rotating a box clears its OCR text and drops its mask.
 """
 
 from __future__ import annotations
@@ -43,7 +43,8 @@ from PySide6.QtWidgets import (
 )
 
 from komapress import config
-from komapress.core.chapter import Chapter, Element, Page, box_polygon, polygon_bounds
+from komapress.core.box import Box
+from komapress.core.chapter import Chapter, Page, Region, TextRegion
 from komapress.gui.canvas import KINDS, PageCanvas, to_pixmap
 from komapress.gui.edits import AddRegion, Change, ChangeRegion, DeleteRegion, EditCommand, StepRun
 from komapress.gui.worker import Job, PageWorker
@@ -107,7 +108,7 @@ class MainWindow(QMainWindow):
         self.worker: PageWorker | None = None
         self.n_done = 0
         self.before_run: list[tuple[Page, object, str, Any]] = []  # values a run may change
-        self.text_rows: list[Element] = []  # text list row -> text region
+        self.text_rows: list[TextRegion] = []  # text list row -> text region
 
         self.undo_stack = QUndoStack(self)
         # Bound methods, not lambdas: Qt drops these connections when the window
@@ -431,7 +432,7 @@ class MainWindow(QMainWindow):
             self.update_text_list(None)
             self.page_info.setText(f"{page.filename}: {exc}")
             return
-        self.view.show_page(to_pixmap(rgb), page.elements)
+        self.view.show_page(to_pixmap(rgb), page.regions)
         self.update_counts(page)
         self.update_visibility()
         self.update_text_list(page)
@@ -467,14 +468,14 @@ class MainWindow(QMainWindow):
 
     # Editing ------------------------------------------------------------------
 
-    def page_edited(self, page: Page, select: Element | None) -> None:
+    def page_edited(self, page: Page, select: Region | None) -> None:
         """Redraw `page` after an edit (called by the undo commands)."""
         if self.chapter is None:
             return
         index = self.chapter.pages.index(page)
         if index != self.page_list.currentRow():
             self.page_list.setCurrentRow(index)  # undo / redo of an edit on another page
-        self.view.set_elements(page.elements, select=select)
+        self.view.set_regions(page.regions, select=select)
         self.update_counts(page)
         self.update_visibility()
         self.update_text_list(page)
@@ -488,35 +489,25 @@ class MainWindow(QMainWindow):
         if page is None:
             return
         self.kind_boxes[EDIT_KIND].setChecked(True)  # a new box must not be hidden
-        element = Element.from_box(EDIT_KIND, box.left(), box.top(), box.right(), box.bottom())
-        self._push(AddRegion(self.page_edited, page, element))
+        region = TextRegion.drawn(Box.from_rect(box.left(), box.top(), box.right(), box.bottom()))
+        self._push(AddRegion(self.page_edited, page, region))
 
-    def on_region_moved(self, element: Element, dx: float, dy: float) -> None:
-        x1, y1, x2, y2 = element.bbox
-        self._push(ChangeRegion(
-            self.page_edited, self.current_page, element, f"move {element.kind}",
-            bbox=(x1 + dx, y1 + dy, x2 + dx, y2 + dy),
-            polygon=element.polygon + [dx, dy],  # keeps the shape
-        ))
+    def _change_box(self, region: TextRegion, action: str, box: Box) -> None:
+        self._push(ChangeRegion(self.page_edited, self.current_page, region, f"{action} {region.kind}", box))
 
-    def on_region_resized(self, element: Element, frame: QRectF) -> None:
-        polygon = box_polygon(frame.left(), frame.top(), frame.right(), frame.bottom(),
-                              element.angle)  # becomes a box
-        self._push(ChangeRegion(
-            self.page_edited, self.current_page, element, f"resize {element.kind}",
-            bbox=polygon_bounds(polygon), polygon=polygon,
-        ))
+    def on_region_moved(self, region: TextRegion, dx: float, dy: float) -> None:
+        self._change_box(region, "move", region.box.translated(dx, dy))
 
-    def on_region_rotated(self, element: Element, angle: float) -> None:
-        polygon = box_polygon(*element.frame, angle)  # becomes a box
-        self._push(ChangeRegion(
-            self.page_edited, self.current_page, element, f"rotate {element.kind}",
-            bbox=polygon_bounds(polygon), polygon=polygon, angle=angle,
-        ))
+    def on_region_resized(self, region: TextRegion, rect: QRectF) -> None:
+        box = Box.from_rect(rect.left(), rect.top(), rect.right(), rect.bottom(), region.box.angle)
+        self._change_box(region, "resize", box)
 
-    def on_selection_changed(self, element: Element | None) -> None:
+    def on_region_rotated(self, region: TextRegion, angle: float) -> None:
+        self._change_box(region, "rotate", region.box.rotated(angle))
+
+    def on_selection_changed(self, region: Region | None) -> None:
         self.update_buttons()
-        row = self.text_rows.index(element) if element in self.text_rows else -1
+        row = self.text_rows.index(region) if region in self.text_rows else -1
         self.text_list.blockSignals(True)  # not a click: don't select back
         self.text_list.setCurrentRow(row)
         self.text_list.blockSignals(False)
@@ -525,7 +516,7 @@ class MainWindow(QMainWindow):
 
     def update_text_list(self, page: Page | None) -> None:
         """One row per text box of the page: "n. text", greyed when not read."""
-        self.text_rows = page.of_kind(EDIT_KIND) if page else []
+        self.text_rows = page.texts() if page else []
         self.text_list.blockSignals(True)
         self.text_list.clear()
         for n, e in enumerate(self.text_rows, start=1):
@@ -544,9 +535,9 @@ class MainWindow(QMainWindow):
             self.view.select(self.text_rows[row])
 
     def delete_selected(self) -> None:
-        element = self.view.selected
-        if element is not None:
-            self._push(DeleteRegion(self.page_edited, self.current_page, element))
+        region = self.view.selected
+        if region is not None:
+            self._push(DeleteRegion(self.page_edited, self.current_page, region))
 
     def undo(self) -> None:
         if not self.busy:
@@ -593,12 +584,12 @@ class MainWindow(QMainWindow):
 
     def start_detection(self) -> None:
         # A detection run replaces the region list of each page
-        snapshot = lambda pages: [(p, p, "elements", p.elements) for p in pages]
+        snapshot = lambda pages: [(p, p, "regions", p.regions) for p in pages]
         self._start_step("detection", load_detector, detect_pages, snapshot)
 
     def start_ocr(self) -> None:
         # An OCR run replaces the text of each text box
-        snapshot = lambda pages: [(p, e, "text", e.text) for p in pages for e in p.of_kind(EDIT_KIND)]
+        snapshot = lambda pages: [(p, e, "text", e.text) for p in pages for e in p.texts()]
         self._start_step("OCR", load_ocr, ocr_pages, snapshot)
 
     def _start_step(
@@ -665,7 +656,7 @@ class MainWindow(QMainWindow):
         """Redraw after undo / redo of a run (stays on the current page)."""
         page = self.current_page
         if page in pages:
-            self.view.set_elements(page.elements)
+            self.view.set_regions(page.regions)
             self.update_counts(page)
             self.update_visibility()
             self.update_text_list(page)

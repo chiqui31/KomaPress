@@ -1,11 +1,11 @@
 """OCR of the text boxes of pages (run by the GUI in a background thread).
 
 [Crops]
-Axis-aligned box of each text region, CROP_MARGIN pixels wider on each side,
-cut from the page decoded at true resolution in grayscale. A rotated box is
-straightened instead (`warpAffine` of its frame, pixels outside the page
-repeat the border). A box too small to be read (MIN_CROP_LONG /
-MIN_CROP_SHORT) gets an empty text.
+The box of each text region (not its mask), CROP_MARGIN pixels wider on each
+side, cut out upright (`warpAffine`: a rotated box is straightened, pixels
+outside the page repeat the border) from the page decoded at true resolution
+in grayscale. The model then letterboxes the crop. A box too small to be read
+(MIN_CROP_LONG / MIN_CROP_SHORT) gets an empty text.
 
 [Batching]
 Crops of several pages share a batch (OCR_BATCH_SIZE boxes per model call), so
@@ -27,7 +27,8 @@ import numpy as np
 
 from komapress import config
 from komapress.ai.ocr import MangaOCR
-from komapress.core.chapter import Element, Page
+from komapress.core.box import Box
+from komapress.core.chapter import Page, TextRegion
 
 log = logging.getLogger("komapress")
 
@@ -43,42 +44,25 @@ def load_ocr() -> MangaOCR:
     return ocr
 
 
-def crop_texts(page: Page) -> list[tuple[Element, np.ndarray | None]]:
+def crop_texts(page: Page) -> list[tuple[TextRegion, np.ndarray | None]]:
     """(text region, grayscale crop) for every text region of `page`; None
     for a box too small to be read."""
     gray = page.load_image(gray=True)
-    h, w = gray.shape
-    crops: list[tuple[Element, np.ndarray | None]] = []
-    for e in page.of_kind("text"):
-        if e.angle:
-            crops.append((e, _straightened(gray, e)))
-            continue
-        x1, y1 = math.floor(e.bbox[0]), math.floor(e.bbox[1])
-        x2, y2 = math.ceil(e.bbox[2]), math.ceil(e.bbox[3])
-        bw, bh = x2 - x1, y2 - y1
-        if max(bw, bh) < MIN_CROP_LONG or min(bw, bh) < MIN_CROP_SHORT:
-            crops.append((e, None))
-            continue
-        x1, y1 = max(x1 - CROP_MARGIN, 0), max(y1 - CROP_MARGIN, 0)
-        x2, y2 = min(x2 + CROP_MARGIN, w), min(y2 + CROP_MARGIN, h)
-        crops.append((e, gray[y1:y2, x1:x2].copy()))  # copy: the page is dropped after
-    return crops
+    return [(r, _crop(gray, r.box)) for r in page.texts()]
 
 
-def _straightened(gray: np.ndarray, e: Element) -> np.ndarray | None:
-    """Rotated box `e` cut out upright (None if too small to be read)."""
-    x1, y1, x2, y2 = e.frame
-    bw, bh = x2 - x1, y2 - y1
-    if max(bw, bh) < MIN_CROP_LONG or min(bw, bh) < MIN_CROP_SHORT:
+def _crop(gray: np.ndarray, box: Box) -> np.ndarray | None:
+    """`box` cut out upright, CROP_MARGIN pixels wider on each side (None if
+    too small to be read)."""
+    if max(box.w, box.h) < MIN_CROP_LONG or min(box.w, box.h) < MIN_CROP_SHORT:
         return None
-    w, h = math.ceil(bw) + 2 * CROP_MARGIN, math.ceil(bh) + 2 * CROP_MARGIN
-    a = math.radians(e.angle)
+    w, h = math.ceil(box.w) + 2 * CROP_MARGIN, math.ceil(box.h) + 2 * CROP_MARGIN
+    a = math.radians(box.angle)
     cos, sin = math.cos(a), math.sin(a)
-    cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
-    # crop pixel (u, v) -> page: rotate (u - w/2, v - h/2) by the angle, around the box center
+    # crop pixel (u, v) -> page: (u - w/2, v - h/2) rotated by the angle, around the box center
     to_page = np.array([
-        [cos, -sin, cx - cos * w / 2 + sin * h / 2],
-        [sin, cos, cy - sin * w / 2 - cos * h / 2],
+        [cos, -sin, box.cx - cos * w / 2 + sin * h / 2],
+        [sin, cos, box.cy - sin * w / 2 - cos * h / 2],
     ])
     return cv2.warpAffine(gray, to_page, (w, h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
                           borderMode=cv2.BORDER_REPLICATE)
@@ -89,7 +73,7 @@ class _PageJob:
     """A page waiting for all its boxes to be read."""
     index: int                                   # in `pages`
     page: Page
-    texts: dict[Element, str] = field(default_factory=dict)
+    texts: dict[TextRegion, str] = field(default_factory=dict)
     remaining: int = 0                           # boxes still in the queue
     failed: bool = False
 
@@ -105,7 +89,7 @@ def ocr_pages(
     (index in `pages`) is finished or failed, `should_stop()` is checked
     between pages and batches. Returns the pages that failed."""
     failed: list[Page] = []
-    queue: list[tuple[_PageJob, Element, np.ndarray]] = []
+    queue: list[tuple[_PageJob, TextRegion, np.ndarray]] = []
     n_finished = n_boxes = n_batches = 0
     started = time.perf_counter()
 
@@ -128,7 +112,7 @@ def ocr_pages(
         if on_page_done is not None:
             on_page_done(job.index)
 
-    def run_batch(chunk: list[tuple[_PageJob, Element, np.ndarray]]) -> None:
+    def run_batch(chunk: list[tuple[_PageJob, TextRegion, np.ndarray]]) -> None:
         nonlocal n_boxes, n_batches
         chunk = [item for item in chunk if not item[0].failed]
         if not chunk:

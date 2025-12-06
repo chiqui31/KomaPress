@@ -2,6 +2,9 @@
 
 Progress goes to the "komapress" logger: the terminal prints it, the GUI
 shows it in its console panel.
+
+Text regions keep their mask polygon and get a box fitted to it (rotated
+when the text is clearly tilted, see `Box.fit` in core/box.py).
 """
 
 from __future__ import annotations
@@ -11,8 +14,9 @@ import time
 from typing import Callable, Sequence
 
 from komapress import config
-from komapress.core.chapter import Element, Page
-from komapress.ai.detector import YoloSeg
+from komapress.core.box import Box
+from komapress.core.chapter import Page, Region, TextRegion
+from komapress.ai.detector import Detection, YoloSeg
 
 log = logging.getLogger("komapress")
 
@@ -25,10 +29,16 @@ def load_detector() -> YoloSeg:
 
 
 def detect_page(detector: YoloSeg, page: Page) -> None:
-    """Replace the elements of `page` with fresh detections (assigned once,
-    at the end: a failed page keeps its previous elements)."""
+    """Replace the regions of `page` with fresh detections (assigned once,
+    at the end: a failed page keeps its previous regions)."""
     detections = detector.inference(page.load_image())
-    page.elements = [Element(d.label, d.conf, d.bbox, d.polygon) for d in detections]
+    page.regions = [_to_region(d) for d in detections]
+
+
+def _to_region(d: Detection) -> Region:
+    if d.label == "text":
+        return TextRegion(d.label, d.conf, d.polygon, Box.fit(d.polygon))
+    return Region(d.label, d.conf, d.polygon)
 
 
 def detect_pages(

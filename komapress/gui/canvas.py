@@ -9,8 +9,8 @@
     drag                          draw a new box, over other regions too
                                   (panels cover most of the page)
     drag the selected region      move it
-    drag a handle                 resize the selected region (it becomes a box),
-                                  along its own sides when it is rotated
+    drag a handle                 resize the selected region, along its own
+                                  sides when it is rotated
     drag the round handle         rotate it around its center (+ Shift: 15° steps)
     Escape                        deselect
 Hovering a region highlights it and shows its confidence (the color gives its
@@ -20,18 +20,21 @@ kind).
 The canvas never changes the page data itself: it previews a drag and emits a
 signal when the mouse is released (`box_drawn`, `region_moved`,
 `region_resized`). The window applies the edit as an undoable command, then
-calls `set_elements` to redraw.
+calls `set_regions` to redraw.
 
 [Qt scene]
 One QGraphicsScene in image pixels (= JSON coordinates): the page pixmap at
-the bottom, one polygon item per element above it, one hover label on top.
+the bottom, one polygon item per region above it, one hover label on top.
+Every region is drawn as its mask polygon; a selected text region also shows
+its box (thin outline + handles), which is what is edited and OCR reads.
+While a box is dragged, its item previews the box (an edit drops the mask).
 Items are grouped by kind so that a checkbox shows / hides a whole kind in
 one call. Selection handles are painted over the scene in screen pixels
 (`drawForeground`), so they keep their size at any zoom.
 
 [Rotation]
-A region's box is its `frame` (box before rotation, page pixels) + its
-`angle` (degrees, clockwise around the frame center): `_rotation` maps the
+A text box (`TextRegion.box`) is drawn from its rectangle before rotation
+(`Box.rect`, here a QRectF called `frame`) and its angle: `_rotation` maps the
 frame to the page. Resizing moves the handle's sides in the frame, then puts
 the new frame back so that the opposite side stays in place.
 """
@@ -51,7 +54,7 @@ from PySide6.QtWidgets import (
     QGraphicsScene, QGraphicsView,
 )
 
-from komapress.core.chapter import Element
+from komapress.core.chapter import Region, TextRegion
 
 KINDS = ("panel", "bubble", "sfx", "text")  # drawing order: smallest on top
 COLORS = {
@@ -96,6 +99,11 @@ def to_pixmap(rgb: np.ndarray) -> QPixmap:
 
 def to_qpolygon(polygon: np.ndarray) -> QPolygonF:
     return QPolygonF([QPointF(float(x), float(y)) for x, y in polygon])
+
+
+def _frame(region: TextRegion) -> QRectF:
+    x1, y1, x2, y2 = region.box.rect
+    return QRectF(QPointF(x1, y1), QPointF(x2, y2))
 
 
 def _rotation(frame: QRectF, angle: float) -> QTransform:
@@ -153,9 +161,9 @@ class _Drag:
     """Mouse drag in progress (left button, or middle button for "pan")."""
     mode: str                         # "pan", "move", "resize", "rotate" or "draw"
     start: QPointF                    # scene position (view position for "pan")
-    element: Element | None = None    # moved / resized / rotated region, or region
+    region: Region | None = None    # moved / resized / rotated region, or region
                                       # clicked when "draw" ends up being a simple click
-    origin: QPolygonF | None = None   # its outline when the drag started
+    origin: QPolygonF | None = None   # its outline (mask) when the drag started
     handle: str = ""                  # resize handle name
     started: bool = False             # mouse went past the drag distance
     frame: QRectF | None = None       # its frame and angle now (preview; see
@@ -163,11 +171,11 @@ class _Drag:
 
 
 class PageCanvas(QGraphicsView):
-    selection_changed = Signal(object)        # Element | None
+    selection_changed = Signal(object)        # Region | None
     box_drawn = Signal(QRectF)                # new box, page pixels
-    region_moved = Signal(object, float, float)   # element, dx, dy
-    region_resized = Signal(object, QRectF)       # element, new frame (angle unchanged)
-    region_rotated = Signal(object, float)        # element, new angle
+    region_moved = Signal(object, float, float)   # region, dx, dy
+    region_resized = Signal(object, QRectF)       # region, new frame (angle unchanged)
+    region_rotated = Signal(object, float)        # region, new angle
 
     def __init__(self, editable_kinds: set[str] | None = None) -> None:
         super().__init__()
@@ -178,10 +186,10 @@ class PageCanvas(QGraphicsView):
         self.setBackgroundBrush(QColor(45, 45, 48))
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)  # Space / Escape keys
         self.layers: dict[str, list[QGraphicsPolygonItem]] = {}
-        self.items_by_element: dict[Element, QGraphicsPolygonItem] = {}
-        self.elements: dict[QGraphicsPolygonItem, Element] = {}
+        self.items_by_region: dict[Region, QGraphicsPolygonItem] = {}
+        self.regions: dict[QGraphicsPolygonItem, Region] = {}
         self.hovered: QGraphicsPolygonItem | None = None
-        self.selected: Element | None = None
+        self.selected: Region | None = None
         self.hover_label = OutlinedText()
         self.draw_preview = QGraphicsRectItem()
         self.draw_preview.setZValue(2)
@@ -202,9 +210,9 @@ class PageCanvas(QGraphicsView):
                 scene.removeItem(item)  # kept across pages (clear() would delete them)
         scene.clear()
         scene.setSceneRect(QRectF())
-        self.layers, self.items_by_element, self.elements = {}, {}, {}
+        self.layers, self.items_by_region, self.regions = {}, {}, {}
 
-    def show_page(self, pixmap: QPixmap, elements: list[Element]) -> None:
+    def show_page(self, pixmap: QPixmap, regions: list[Region]) -> None:
         self.clear_page()
         scene = self.scene()
         page = QGraphicsPixmapItem(pixmap)
@@ -216,33 +224,33 @@ class PageCanvas(QGraphicsView):
         scene.addItem(self.hover_label)
         self.draw_preview.hide()
         scene.addItem(self.draw_preview)
-        self.set_elements(elements)
+        self.set_regions(regions)
         self.fit()
 
-    def set_elements(self, elements: list[Element], select: Element | None = None) -> None:
+    def set_regions(self, regions: list[Region], select: Region | None = None) -> None:
         """(Re)draw the regions without touching the page image or the zoom.
         `select` becomes the selection; otherwise it is kept if still there."""
         scene = self.scene()
-        for item in self.elements:
+        for item in self.regions:
             scene.removeItem(item)
         self.hovered = None
         self.hover_label.hide()
         self.layers = {kind: [] for kind in KINDS}
-        self.items_by_element, self.elements = {}, {}
+        self.items_by_region, self.regions = {}, {}
         for kind in KINDS:
-            for e in elements:
+            for e in regions:
                 if e.kind == kind:
-                    self.layers[kind].append(self._add_element(e))
+                    self.layers[kind].append(self._add_region(e))
         previous = self.selected
         keep = select if select is not None else previous
         self.selected = None  # its item is gone: restyle the new one
-        if keep in self.items_by_element:
+        if keep in self.items_by_region:
             self._set_selected(keep)
         elif previous is not None:
             self.viewport().update()
             self.selection_changed.emit(None)  # the selected region was removed
 
-    def _add_element(self, e: Element) -> QGraphicsPolygonItem:
+    def _add_region(self, e: Region) -> QGraphicsPolygonItem:
         color = COLORS.get(e.kind, QColor(200, 200, 200))
         item = QGraphicsPolygonItem(to_qpolygon(e.polygon))
         item.setPen(self._pen(color, LINE_WIDTH))
@@ -250,8 +258,8 @@ class PageCanvas(QGraphicsView):
         fill.setAlpha(FILL_ALPHA)
         item.setBrush(fill)
         self.scene().addItem(item)
-        self.items_by_element[e] = item
-        self.elements[item] = e
+        self.items_by_region[e] = item
+        self.regions[item] = e
         return item
 
     @staticmethod
@@ -266,7 +274,7 @@ class PageCanvas(QGraphicsView):
                 item.setVisible(kinds.get(kind, True))
         if self.hovered is not None and not self.hovered.isVisible():
             self._set_hovered(None)
-        if self.selected is not None and not self.items_by_element[self.selected].isVisible():
+        if self.selected is not None and not self.items_by_region[self.selected].isVisible():
             self._set_selected(None)
 
     def set_editable(self, editable: bool) -> None:
@@ -281,46 +289,46 @@ class PageCanvas(QGraphicsView):
 
     # Selection and hover ------------------------------------------------------
 
-    def _set_selected(self, element: Element | None) -> None:
-        if element is self.selected:
+    def _set_selected(self, region: Region | None) -> None:
+        if region is self.selected:
             return
-        previous = self.items_by_element.get(self.selected) if self.selected else None
-        self.selected = element
+        previous = self.items_by_region.get(self.selected) if self.selected else None
+        self.selected = region
         if previous is not None and previous is not self.hovered:
             previous.setPen(self._pen(previous.pen().color(), LINE_WIDTH))
-        if element is not None:
-            item = self.items_by_element[element]
+        if region is not None:
+            item = self.items_by_region[region]
             item.setPen(self._pen(item.pen().color(), HOVER_LINE_WIDTH))
         self.viewport().update()  # handles
-        self.selection_changed.emit(element)
+        self.selection_changed.emit(region)
 
     def deselect(self) -> None:
         self._set_selected(None)
 
-    def select(self, element: Element) -> None:
-        """Select `element` (e.g. from the text list) and scroll it into view."""
-        item = self.items_by_element.get(element)
+    def select(self, region: Region) -> None:
+        """Select `region` (e.g. from the text list) and scroll it into view."""
+        item = self.items_by_region.get(region)
         if item is None or not self.editable:
             return
         item.setVisible(True)
-        self._set_selected(element)
+        self._set_selected(region)
         self.ensureVisible(item, 40, 40)
 
     def _set_hovered(self, item: QGraphicsPolygonItem | None) -> None:
         """Thicker outline + confidence label on the region under the mouse."""
         if item is self.hovered:
             return
-        if self.hovered is not None and self.elements.get(self.hovered) is not self.selected:
+        if self.hovered is not None and self.regions.get(self.hovered) is not self.selected:
             self.hovered.setPen(self._pen(self.hovered.pen().color(), LINE_WIDTH))
         self.hovered = item
         if item is None:
             self.hover_label.hide()
             return
-        e = self.elements[item]
+        e = self.regions[item]
         color = item.pen().color()
         item.setPen(self._pen(color, HOVER_LINE_WIDTH))
         self.hover_label.set_text(f"{e.conf:.2f}", color)
-        self.hover_label.setPos(e.bbox[0], e.bbox[1])
+        self.hover_label.setPos(item.polygon().boundingRect().topLeft())
         self.hover_label.show()
 
     def _region_at(self, scene_pos: QPointF, editable: bool = False) -> QGraphicsPolygonItem | None:
@@ -328,8 +336,8 @@ class PageCanvas(QGraphicsView):
         inside a panel -> the text), among the editable kinds if `editable`."""
         hits = [
             it for it in self.scene().items(scene_pos)
-            if it in self.elements and it.isVisible()
-            and (not editable or self.elements[it].kind in self.editable_kinds)
+            if it in self.regions and it.isVisible()
+            and (not editable or self.regions[it].kind in self.editable_kinds)
         ]
         area = lambda it: it.boundingRect().width() * it.boundingRect().height()
         return min(hits, key=area, default=None)
@@ -337,10 +345,9 @@ class PageCanvas(QGraphicsView):
     def _selected_box(self) -> tuple[QRectF, float]:
         """Frame and angle of the selected region (of its preview while dragging)."""
         drag = self.drag
-        if drag is not None and drag.started and drag.element is self.selected and drag.frame is not None:
+        if drag is not None and drag.started and drag.region is self.selected and drag.frame is not None:
             return drag.frame, drag.angle
-        x1, y1, x2, y2 = self.selected.frame
-        return QRectF(QPointF(x1, y1), QPointF(x2, y2)), self.selected.angle
+        return _frame(self.selected), self.selected.box.angle
 
     def _handle_points(self) -> dict[str, QPointF]:
         """Handle centers of the selected region, viewport pixels: the 8 resize
@@ -370,15 +377,18 @@ class PageCanvas(QGraphicsView):
         return ""
 
     def drawForeground(self, painter: QPainter, rect: QRectF) -> None:
-        """Selection handles: white squares with the region's color, screen-sized,
-        and a round rotation handle on a stem above the top side."""
+        """Selected box: thin outline, white square handles with the region's
+        color, screen-sized, and a round rotation handle on a stem above the
+        top side."""
         handles = self._handle_rects()
         if not handles:
             return
-        color = self.items_by_element[self.selected].pen().color()
+        color = self.items_by_region[self.selected].pen().color()
         painter.save()
         painter.resetTransform()  # viewport pixels
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(color, 1))
+        painter.drawPolygon(QPolygonF([handles[h].center() for h in ("tl", "tr", "br", "bl")]))
         painter.setPen(QPen(color, 1.5))
         painter.setBrush(QColor(255, 255, 255))
         rotate = handles.pop("rotate")
@@ -404,14 +414,14 @@ class PageCanvas(QGraphicsView):
 
         handle = self._handle_at(pos)
         if handle:
-            item = self.items_by_element[self.selected]
+            item = self.items_by_region[self.selected]
             frame, angle = self._selected_box()
             mode = "rotate" if handle == "rotate" else "resize"
             self.drag = _Drag(mode, scene_pos, self.selected, item.polygon(), handle,
                               frame=frame, angle=angle)
             return
         item = self._region_at(scene_pos, editable=True)
-        clicked = self.elements[item] if item is not None else None
+        clicked = self.regions[item] if item is not None else None
         if clicked is not None and clicked is self.selected:
             frame, angle = self._selected_box()
             self.drag = _Drag("move", scene_pos, clicked, item.polygon(), frame=frame, angle=angle)
@@ -442,23 +452,21 @@ class PageCanvas(QGraphicsView):
             self._set_hovered(None)
 
         if drag.mode == "move":
-            item = self.items_by_element[drag.element]
-            dx, dy = self._clamped_move(drag.origin.boundingRect(), scene_pos - drag.start)
-            x1, y1, x2, y2 = drag.element.frame
-            drag.frame = QRectF(QPointF(x1 + dx, y1 + dy), QPointF(x2 + dx, y2 + dy))
-            item.setPolygon(drag.origin.translated(dx, dy))
+            item = self.items_by_region[drag.region]
+            start = _frame(drag.region)
+            dx, dy = self._clamped_move(_box(start, drag.angle).boundingRect(), scene_pos - drag.start)
+            drag.frame = start.translated(dx, dy)
+            item.setPolygon(_box(drag.frame, drag.angle))
         elif drag.mode == "resize":
-            item = self.items_by_element[drag.element]
-            x1, y1, x2, y2 = drag.element.frame
-            frame = QRectF(QPointF(x1, y1), QPointF(x2, y2))
-            drag.frame = self._resized(frame, drag.angle, drag.handle, scene_pos)
+            item = self.items_by_region[drag.region]
+            drag.frame = self._resized(_frame(drag.region), drag.angle, drag.handle, scene_pos)
             item.setPolygon(_box(drag.frame, drag.angle))
         elif drag.mode == "rotate":
-            item = self.items_by_element[drag.element]
+            item = self.items_by_region[drag.region]
             c = drag.frame.center()
             turned = math.degrees(math.atan2(scene_pos.y() - c.y(), scene_pos.x() - c.x())
                                   - math.atan2(drag.start.y() - c.y(), drag.start.x() - c.x()))
-            angle = drag.element.angle + turned
+            angle = drag.region.box.angle + turned
             if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
                 angle = round(angle / ROTATE_SNAP) * ROTATE_SNAP
             drag.angle = (angle + 180) % 360 - 180  # -180 <= angle < 180
@@ -478,25 +486,22 @@ class PageCanvas(QGraphicsView):
             return
         if not drag.started:  # simple click
             if drag.mode == "draw":
-                self._set_selected(drag.element)
+                self._set_selected(drag.region)
             return
 
         min_size = MIN_BOX_SIZE / self.zoom
-        if drag.mode == "move":
-            item = self.items_by_element[drag.element]
-            moved = item.polygon().boundingRect().topLeft() - drag.origin.boundingRect().topLeft()
-            if moved.manhattanLength() > 0:
-                self.region_moved.emit(drag.element, moved.x(), moved.y())
-        elif drag.mode == "resize":
-            item = self.items_by_element[drag.element]
-            box = drag.frame
-            if box.width() >= min_size and box.height() >= min_size and item.polygon() != drag.origin:
-                self.region_resized.emit(drag.element, box)
-            else:
-                item.setPolygon(drag.origin)  # too small: cancel
-        elif drag.mode == "rotate":
-            if drag.angle != drag.element.angle:
-                self.region_rotated.emit(drag.element, drag.angle)
+        if drag.mode in ("move", "resize", "rotate"):
+            frame, box = drag.frame, _frame(drag.region)
+            moved = frame.center() - box.center()
+            if drag.mode == "move" and moved.manhattanLength() > 0:
+                self.region_moved.emit(drag.region, moved.x(), moved.y())
+            elif (drag.mode == "resize" and frame.width() >= min_size and frame.height() >= min_size
+                    and frame != box):
+                self.region_resized.emit(drag.region, frame)
+            elif drag.mode == "rotate" and drag.angle != drag.region.box.angle:
+                self.region_rotated.emit(drag.region, drag.angle)
+            else:  # no change, or too small: back to the mask
+                self.items_by_region[drag.region].setPolygon(drag.origin)
         elif drag.mode == "draw":
             box = self.draw_preview.rect()
             self.draw_preview.hide()
@@ -516,7 +521,7 @@ class PageCanvas(QGraphicsView):
             shape = Qt.CursorShape.ArrowCursor
         elif handle := self._handle_at(pos):
             shape = self._handle_cursor(handle)
-        elif item is not None and self.elements[item] is self.selected:
+        elif item is not None and self.regions[item] is self.selected:
             shape = Qt.CursorShape.SizeAllCursor  # drag moves it
         elif self.page_rect.contains(scene_pos):
             shape = Qt.CursorShape.CrossCursor  # drag draws a box

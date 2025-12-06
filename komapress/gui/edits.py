@@ -11,9 +11,10 @@ from typing import Any, Callable
 
 from PySide6.QtGui import QUndoCommand
 
-from komapress.core.chapter import Element, Page
+from komapress.core.box import Box
+from komapress.core.chapter import Page, Region, TextRegion
 
-OnDone = Callable[[Page, Element | None], None]
+OnDone = Callable[[Page, Region | None], None]
 
 
 class EditCommand(QUndoCommand):
@@ -24,49 +25,50 @@ class EditCommand(QUndoCommand):
 
 
 class AddRegion(EditCommand):
-    def __init__(self, on_done: OnDone, page: Page, element: Element) -> None:
-        super().__init__(on_done, page, f"add {element.kind}")
-        self.element = element
+    def __init__(self, on_done: OnDone, page: Page, region: Region) -> None:
+        super().__init__(on_done, page, f"add {region.kind}")
+        self.region = region
 
     def redo(self) -> None:
-        self.page.elements.append(self.element)
-        self.on_done(self.page, self.element)
+        self.page.regions.append(self.region)
+        self.on_done(self.page, self.region)
 
     def undo(self) -> None:
-        self.page.elements.remove(self.element)
+        self.page.regions.remove(self.region)
         self.on_done(self.page, None)
 
 
 class DeleteRegion(EditCommand):
-    def __init__(self, on_done: OnDone, page: Page, element: Element) -> None:
-        super().__init__(on_done, page, f"delete {element.kind}")
-        self.element = element
-        self.index = page.elements.index(element)  # undo puts it back in place
+    def __init__(self, on_done: OnDone, page: Page, region: Region) -> None:
+        super().__init__(on_done, page, f"delete {region.kind}")
+        self.region = region
+        self.index = page.regions.index(region)  # undo puts it back in place
 
     def redo(self) -> None:
-        self.page.elements.remove(self.element)
+        self.page.regions.remove(self.region)
         self.on_done(self.page, None)
 
     def undo(self) -> None:
-        self.page.elements.insert(self.index, self.element)
-        self.on_done(self.page, self.element)
+        self.page.regions.insert(self.index, self.region)
+        self.on_done(self.page, self.region)
 
 
 class ChangeRegion(EditCommand):
-    """New geometry for a region: it becomes a "user" region and loses its OCR
-    text, which no longer matches the box (undo brings both back)."""
-    FIELDS = ("bbox", "polygon", "angle", "source", "text")
+    """New box for a text region: it becomes a "user" region (its mask is
+    dropped: polygon = box corners, confidence 1.0) and loses its OCR text,
+    which no longer matches the box (undo brings all of them back)."""
+    FIELDS = ("box", "polygon", "conf", "source", "text")
 
-    def __init__(self, on_done: OnDone, page: Page, element: Element, text: str, **new) -> None:
+    def __init__(self, on_done: OnDone, page: Page, region: TextRegion, text: str, box: Box) -> None:
         super().__init__(on_done, page, text)
-        self.element = element
-        self.old = {f: getattr(element, f) for f in self.FIELDS}
-        self.new = {**self.old, **new, "source": "user", "text": None}
+        self.region = region
+        self.old = {f: getattr(region, f) for f in self.FIELDS}
+        self.new = {"box": box, "polygon": box.corners(), "conf": 1.0, "source": "user", "text": None}
 
     def _apply(self, values: dict) -> None:
         for name, value in values.items():
-            setattr(self.element, name, value)
-        self.on_done(self.page, self.element)
+            setattr(self.region, name, value)
+        self.on_done(self.page, self.region)
 
     def redo(self) -> None:
         self._apply(self.new)
@@ -79,8 +81,8 @@ class ChangeRegion(EditCommand):
 # Pipeline runs (detection, OCR)
 # ------------------------------------------------------------------------------
 
-# (page, object, attribute, old value, new value): `page.elements` for a
-# detection run, `element.text` for an OCR run
+# (page, object, attribute, old value, new value): `page.regions` for a
+# detection run, `region.text` for an OCR run
 Change = tuple[Page, object, str, Any, Any]
 
 

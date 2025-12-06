@@ -57,8 +57,8 @@ Detection and OCR run in the background (pages can be browsed meanwhile,
 `Cancel` stops after the current page). Each run is a single undo step
 (`Ctrl+Z` restores the pages as they were before it) and is not saved
 automatically: save with `Ctrl+S`.
-OCR reads the text boxes only (a rotated box is straightened first); moving,
-resizing or rotating a box clears its text (run OCR again).
+OCR reads the box of each text region (straightened first when it is
+rotated); moving, resizing or rotating a box clears its text (run OCR again).
 
 ### Editing text boxes
 
@@ -71,18 +71,29 @@ default: tick them below the page.
 | New text box | drag anywhere on the page, over other regions too |
 | Select | click a text box |
 | Move | drag the selected box |
-| Resize | drag a handle of the selected box (it becomes a rectangle) |
+| Resize | drag a handle of the selected box |
 | Rotate | drag the round handle above the selected box (`Shift`: 15° steps) |
 | Delete | `Delete` or *Delete text box* |
 | Undo / redo | `Ctrl+Z` / `Ctrl+Y` |
 | Pan | middle button drag, or `Space` + drag |
 | Save | `Ctrl+S` (*Save \** in red means unsaved edits) |
 
-Drawn and edited boxes are saved with `"source": "user"`, detected regions
-with `"source": "model"`. Running detection again on a page replaces all its
-regions, hand-made ones included (undo the run to get them back).
-A rotated box has an `"angle"` (degrees, clockwise; 0 when not rotated): its
-`polygon` is the rotated rectangle, its `bbox` the axis-aligned box around it.
+Running detection again on a page replaces all its regions, hand-made ones
+included (undo the run to get them back).
+
+### Saved regions (JSON)
+
+- Panels, bubbles and sfx: `kind`, `conf` and their mask `polygon`.
+- Text: the same, plus a `box` (`center`, `size`, `angle` in degrees,
+  clockwise), the OCR `text` (`null` until read) and a `source`.
+  - `"model"`: detected; `polygon` is the segmentation mask, and the box is
+    fitted to it (rotated when the text is clearly tilted: 5° to 45°,
+    elongated, tighter than a straight box).
+  - `"user"`: drawn or edited; the mask is dropped, `polygon` is the 4
+    corners of the box and `conf` is 1.0.
+
+The page shows every region's `polygon`; selecting a text shows its box
+(thin outline + handles), which is what you edit and what OCR reads.
 
 ## Layout
 
@@ -91,7 +102,8 @@ main.py                  opens the app
 komapress/
 ├── config.py            paths and model options
 ├── core/
-│   └── chapter.py       Element / Page / Chapter + JSON save / load
+│   ├── box.py           rotated text box + its fit to a detected mask
+│   └── chapter.py       Region / TextRegion / Page / Chapter + JSON save / load
 ├── ai/                  model wrappers (arrays in, plain results out)
 │   ├── detector.py      YOLO11-seg
 │   └── ocr.py           MangaOCR

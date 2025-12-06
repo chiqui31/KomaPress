@@ -1,19 +1,20 @@
-"""Chapter data: `Element` (one detection), `Page` (one image and its
-elements) and `Chapter` (ordered pages of a folder), plus JSON save / load.
+"""Chapter data: `Region` / `TextRegion` (one detection), `Page` (one image
+and its regions) and `Chapter` (ordered pages of a folder), plus JSON save /
+load.
 
 Coordinates are pixels of the original image file.
 
-[Rotated boxes]
-A region rotated by the user has an `angle` (degrees, clockwise on screen,
-around its center): its polygon is then the 4 corners of its box, rotated,
-and `bbox` stays the axis-aligned bounds of the polygon. `frame` gives the box
-before rotation (what resizing and the OCR crop work with).
+[Regions]
+    Region       panel, bubble or sfx: a mask polygon, nothing else
+    TextRegion   text: its mask polygon + a `Box` (rotated rectangle, see
+                 core/box.py) that the user edits and OCR reads, + the text
+A text box drawn or edited by the user has no mask any more: its polygon is
+the 4 corners of its box, and its confidence 1.0.
 """
 
 from __future__ import annotations
 
 import json
-import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,74 +22,58 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from komapress.core.box import Box
+
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 
 
-@dataclass(eq=False)  # compared by identity: two equal boxes are still two regions
-class Element:
-    kind: str                                # "panel", "bubble", "text" or "sfx"
+@dataclass(eq=False)  # compared by identity: two equal shapes are still two regions
+class Region:
+    kind: str           # "panel", "bubble", "sfx" ("text": TextRegion)
     conf: float
-    bbox: tuple[float, float, float, float]  # x1, y1, x2, y2
-    polygon: np.ndarray                      # (N, 2) float32
-    source: str = "model"                    # "model" (detected) or "user" (drawn / edited)
-    text: str | None = None                  # OCR result (None: not read yet)
-    angle: float = 0.0                       # rotation, degrees clockwise (0: not rotated)
-
-    @classmethod
-    def from_box(cls, kind: str, x1: float, y1: float, x2: float, y2: float) -> Element:
-        """Rectangle drawn by the user (confidence 1.0)."""
-        return cls(kind, 1.0, (x1, y1, x2, y2), box_polygon(x1, y1, x2, y2), source="user")
+    polygon: np.ndarray  # (N, 2) float32
 
     @property
-    def frame(self) -> tuple[float, float, float, float]:
-        """x1, y1, x2, y2 of the box before rotation (= `bbox` if not rotated)."""
-        if not self.angle:
-            return self.bbox
-        tl, tr, _br, bl = self.polygon.astype(np.float64)  # corners from `box_polygon`
-        w, h = float(np.linalg.norm(tr - tl)), float(np.linalg.norm(bl - tl))
-        cx, cy = (float(v) for v in self.polygon.mean(axis=0, dtype=np.float64))
-        return cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2
+    def bbox(self) -> tuple[float, float, float, float]:
+        """x1, y1, x2, y2 of the axis-aligned box around the polygon."""
+        (x1, y1), (x2, y2) = self.polygon.min(axis=0), self.polygon.max(axis=0)
+        return float(x1), float(y1), float(x2), float(y2)
 
     def to_dict(self) -> dict:
         return {
             "kind": self.kind,
             "conf": round(self.conf, 4),
-            "source": self.source,
-            "bbox": [round(v, 1) for v in self.bbox],
             "polygon": np.round(self.polygon, 1).tolist(),
-            "text": self.text,
-            "angle": round(self.angle, 2),
         }
 
+    @staticmethod
+    def from_dict(data: dict) -> Region:
+        """Region or TextRegion, from its kind."""
+        polygon = np.asarray(data["polygon"], np.float32)
+        if data["kind"] != "text":
+            return Region(data["kind"], data["conf"], polygon)
+        return TextRegion(data["kind"], data["conf"], polygon, Box.from_dict(data["box"]),
+                          data["source"], data["text"])
+
+
+@dataclass(eq=False)
+class TextRegion(Region):
+    box: Box
+    source: str = "model"    # "model" (detected) or "user" (drawn / edited)
+    text: str | None = None  # OCR result (None: not read yet)
+
     @classmethod
-    def from_dict(cls, data: dict) -> Element:
-        return cls(
-            kind=data["kind"],
-            conf=data["conf"],
-            bbox=tuple(data["bbox"]),
-            polygon=np.asarray(data["polygon"], np.float32),
-            source=data.get("source", "model"),  # files saved before editing existed
-            text=data.get("text"),
-            angle=data.get("angle", 0.0),
-        )
+    def drawn(cls, box: Box) -> TextRegion:
+        """Text box drawn by the user: no mask, confidence 1.0."""
+        return cls("text", 1.0, box.corners(), box, source="user")
 
-
-def box_polygon(x1: float, y1: float, x2: float, y2: float, angle: float = 0.0) -> np.ndarray:
-    """Corners of a box, clockwise from top-left, rotated by `angle` degrees
-    (clockwise on screen) around its center."""
-    corners = np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], np.float64)
-    if angle:
-        center = corners.mean(axis=0)
-        a = math.radians(angle)
-        rotation = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]])
-        corners = (corners - center) @ rotation.T + center
-    return corners.astype(np.float32)
-
-
-def polygon_bounds(polygon: np.ndarray) -> tuple[float, float, float, float]:
-    """x1, y1, x2, y2 of the axis-aligned box around `polygon`."""
-    (x1, y1), (x2, y2) = polygon.min(axis=0), polygon.max(axis=0)
-    return float(x1), float(y1), float(x2), float(y2)
+    def to_dict(self) -> dict:
+        return {
+            **super().to_dict(),
+            "source": self.source,
+            "box": self.box.to_dict(),
+            "text": self.text,
+        }
 
 
 class Page:
@@ -96,14 +81,17 @@ class Page:
         self.path = path
         self.width = 0   # set once the image is loaded
         self.height = 0
-        self.elements: list[Element] = []
+        self.regions: list[Region] = []
 
     @property
     def filename(self) -> str:
         return self.path.name
 
-    def of_kind(self, kind: str) -> list[Element]:
-        return [e for e in self.elements if e.kind == kind]
+    def of_kind(self, kind: str) -> list[Region]:
+        return [r for r in self.regions if r.kind == kind]
+
+    def texts(self) -> list[TextRegion]:
+        return [r for r in self.regions if isinstance(r, TextRegion)]
 
     def load_image(self, gray: bool = False) -> np.ndarray:
         """Pixels of the page: RGB, or one channel if `gray` (decoded directly
@@ -145,7 +133,7 @@ class Chapter:
                     "file": page.filename,
                     "width": page.width,
                     "height": page.height,
-                    "elements": [e.to_dict() for e in page.elements],
+                    "regions": [r.to_dict() for r in page.regions],
                 }
                 for page in self.pages
             ],
@@ -164,7 +152,7 @@ class Chapter:
             if page is None:
                 continue  # image removed from the folder since the run
             page.width, page.height = entry["width"], entry["height"]
-            page.elements = [Element.from_dict(e) for e in entry["elements"]]
+            page.regions = [Region.from_dict(r) for r in entry["regions"]]
         return chapter
 
 
