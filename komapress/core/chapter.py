@@ -10,6 +10,13 @@ Coordinates are pixels of the original image file.
                  core/box.py) that the user edits and OCR reads, + the text
 A text box drawn or edited by the user has no mask any more: its polygon is
 the 4 corners of its box, and its confidence 1.0.
+
+[Page]
+    layout   panels, bubbles and sfx: shapes only, to help ordering
+    texts    text regions, in reading order (the list order IS the order)
+The reading order belongs to the user: the Order step (core/order.py) sorts
+`texts` from the layout, then the user may reorder them by hand. No link
+between regions is kept (texts are edited freely: none could stay right).
 """
 
 from __future__ import annotations
@@ -48,12 +55,7 @@ class Region:
 
     @staticmethod
     def from_dict(data: dict) -> Region:
-        """Region or TextRegion, from its kind."""
-        polygon = np.asarray(data["polygon"], np.float32)
-        if data["kind"] != "text":
-            return Region(data["kind"], data["conf"], polygon)
-        return TextRegion(data["kind"], data["conf"], polygon, Box.from_dict(data["box"]),
-                          data["source"], data["text"])
+        return Region(data["kind"], data["conf"], np.asarray(data["polygon"], np.float32))
 
 
 @dataclass(eq=False)
@@ -68,12 +70,19 @@ class TextRegion(Region):
         return cls("text", 1.0, box.corners(), box, source="user")
 
     def to_dict(self) -> dict:
+        """No "kind": a page's `texts` hold texts only."""
         return {
-            **super().to_dict(),
+            "conf": round(self.conf, 4),
+            "polygon": np.round(self.polygon, 1).tolist(),
             "source": self.source,
             "box": self.box.to_dict(),
             "text": self.text,
         }
+
+    @staticmethod
+    def from_dict(data: dict) -> TextRegion:
+        return TextRegion("text", data["conf"], np.asarray(data["polygon"], np.float32),
+                          Box.from_dict(data["box"]), data["source"], data["text"])
 
 
 class Page:
@@ -81,17 +90,20 @@ class Page:
         self.path = path
         self.width = 0   # set once the image is loaded
         self.height = 0
-        self.regions: list[Region] = []
+        self.layout: list[Region] = []     # see [Page]
+        self.texts: list[TextRegion] = []  # reading order
 
     @property
     def filename(self) -> str:
         return self.path.name
 
+    @property
+    def regions(self) -> list[Region]:
+        """Layout and texts together (drawing, counts)."""
+        return [*self.layout, *self.texts]
+
     def of_kind(self, kind: str) -> list[Region]:
         return [r for r in self.regions if r.kind == kind]
-
-    def texts(self) -> list[TextRegion]:
-        return [r for r in self.regions if isinstance(r, TextRegion)]
 
     def load_image(self, gray: bool = False) -> np.ndarray:
         """Pixels of the page: RGB, or one channel if `gray` (decoded directly
@@ -133,7 +145,8 @@ class Chapter:
                     "file": page.filename,
                     "width": page.width,
                     "height": page.height,
-                    "regions": [r.to_dict() for r in page.regions],
+                    "layout": [r.to_dict() for r in page.layout],
+                    "texts": [t.to_dict() for t in page.texts],
                 }
                 for page in self.pages
             ],
@@ -152,7 +165,8 @@ class Chapter:
             if page is None:
                 continue  # image removed from the folder since the run
             page.width, page.height = entry["width"], entry["height"]
-            page.regions = [Region.from_dict(r) for r in entry["regions"]]
+            page.layout = [Region.from_dict(r) for r in entry["layout"]]
+            page.texts = [TextRegion.from_dict(t) for t in entry["texts"]]
         return chapter
 
 

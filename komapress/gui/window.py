@@ -2,19 +2,23 @@
 texts and logs on the right.
 
 [Layout]
-    left     Open chapter / scope (all pages or current page) + Detect, OCR /
+    left     Open chapter / scope (all pages or current page) + Detect, OCR, Order /
              Save, Edit (undo / redo, delete), page list, current page info
     middle   page canvas (`canvas.PageCanvas`), below it: first / previous
              page, kind checkboxes + fit page, next / last page
-    right    texts of the current page (click: select the box), log console
+    right    texts of the current page in reading order (click: select the
+             box; drag: reorder), log console
              (records of the "komapress" logger), progress + Cancel (only
              while a step runs)
 
-[Steps: detection, OCR]
+[Steps: detection, OCR, order]
 Run in a background thread (`worker.PageWorker`), one page at a time, so the
 window stays responsive: pages can be browsed meanwhile and Cancel stops
 before the next page (OCR: the next batch). Editing is disabled meanwhile.
-Each model is loaded on its first run. A run is one undo step (`StepRun`,
+Each model is loaded on its first run (ordering needs none). The text list
+lists the texts in reading order: detection order until Order runs. The
+order then belongs to the user: rows can be dragged (undoable), a new box is
+read last, other edits never reorder; running Order again resorts them all. A run is one undo step (`StepRun`,
 also when cancelled: it holds the finished pages) and is not saved by itself.
 
 [Editing]
@@ -34,10 +38,10 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import QObject, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QModelIndex, QObject, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QKeySequence, QShortcut, QUndoStack
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QListWidget,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QListWidget,
     QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QStyle,
     QToolButton, QVBoxLayout, QWidget,
 )
@@ -46,10 +50,11 @@ from komapress import config
 from komapress.core.box import Box
 from komapress.core.chapter import Chapter, Page, Region, TextRegion
 from komapress.gui.canvas import KINDS, PageCanvas, to_pixmap
-from komapress.gui.edits import AddRegion, Change, ChangeRegion, DeleteRegion, EditCommand, StepRun
+from komapress.gui.edits import AddText, Change, ChangeRegion, DeleteText, EditCommand, MoveText, StepRun
 from komapress.gui.worker import Job, PageWorker
 from komapress.pipeline.detection import detect_pages, load_detector
 from komapress.pipeline.ocr import load_ocr, ocr_pages
+from komapress.pipeline.order import order_pages
 
 log = logging.getLogger("komapress")
 
@@ -170,9 +175,14 @@ class MainWindow(QMainWindow):
         self.ocr_button = QPushButton("OCR")
         self.ocr_button.setToolTip("Read the text boxes (replaces their previous text)")
         self.ocr_button.clicked.connect(self.start_ocr)
+        self.order_button = QPushButton("Order")
+        self.order_button.setToolTip("Sort the texts in reading order from the panels and bubbles "
+                                     "(replaces the previous order, manual moves included)")
+        self.order_button.clicked.connect(self.start_order)
         step_row = QHBoxLayout()
         step_row.addWidget(self.detect_button)
         step_row.addWidget(self.ocr_button)
+        step_row.addWidget(self.order_button)
 
         self.save_button = QPushButton("Save")
         self.save_button.setToolTip("Write output/<chapter>.json (Ctrl+S)")
@@ -227,6 +237,9 @@ class MainWindow(QMainWindow):
         self.text_list = QListWidget()
         self.text_list.setWordWrap(True)
         self.text_list.currentRowChanged.connect(self.on_text_row_chosen)
+        self.text_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.text_list.setToolTip("Reading order: drag a row to move the text")
+        self.text_list.model().rowsMoved.connect(self.on_text_rows_moved)
         texts = QWidget()
         texts_layout = QVBoxLayout(texts)
         texts_layout.setContentsMargins(0, 0, 0, 0)
@@ -490,7 +503,7 @@ class MainWindow(QMainWindow):
             return
         self.kind_boxes[EDIT_KIND].setChecked(True)  # a new box must not be hidden
         region = TextRegion.drawn(Box.from_rect(box.left(), box.top(), box.right(), box.bottom()))
-        self._push(AddRegion(self.page_edited, page, region))
+        self._push(AddText(self.page_edited, page, region))
 
     def _change_box(self, region: TextRegion, action: str, box: Box) -> None:
         self._push(ChangeRegion(self.page_edited, self.current_page, region, f"{action} {region.kind}", box))
@@ -516,7 +529,7 @@ class MainWindow(QMainWindow):
 
     def update_text_list(self, page: Page | None) -> None:
         """One row per text box of the page: "n. text", greyed when not read."""
-        self.text_rows = page.texts() if page else []
+        self.text_rows = list(page.texts) if page else []
         self.text_list.blockSignals(True)
         self.text_list.clear()
         for n, e in enumerate(self.text_rows, start=1):
@@ -529,6 +542,16 @@ class MainWindow(QMainWindow):
         self.text_list.setCurrentRow(self.text_rows.index(selected) if selected in self.text_rows else -1)
         self.text_list.blockSignals(False)
 
+    def on_text_rows_moved(self, _parent: QModelIndex, start: int, _end: int,
+                           _destination: QModelIndex, row: int) -> None:
+        """A row was dropped before `row` (indices before the move)."""
+        page = self.current_page
+        index = row if row < start else row - 1
+        if page is None or self.busy or index == start:
+            return
+        command = MoveText(self.page_edited, page, self.text_rows[start], index)
+        QTimer.singleShot(0, lambda: self._push(command))  # not during Qt's drop: rebuilds the list
+
     def on_text_row_chosen(self, row: int) -> None:
         if 0 <= row < len(self.text_rows):
             self.kind_boxes[EDIT_KIND].setChecked(True)  # hidden boxes can't be selected
@@ -537,7 +560,7 @@ class MainWindow(QMainWindow):
     def delete_selected(self) -> None:
         region = self.view.selected
         if region is not None:
-            self._push(DeleteRegion(self.page_edited, self.current_page, region))
+            self._push(DeleteText(self.page_edited, self.current_page, region))
 
     def undo(self) -> None:
         if not self.busy:
@@ -559,11 +582,13 @@ class MainWindow(QMainWindow):
         self.open_button.setEnabled(idle)
         self.detect_button.setEnabled(has_pages and idle)
         self.ocr_button.setEnabled(has_pages and idle)
+        self.order_button.setEnabled(has_pages and idle)
         self.scope_box.setEnabled(has_pages and idle)
         self.save_button.setEnabled(self.chapter is not None and idle)
         self.undo_button.setEnabled(idle and self.undo_stack.canUndo())
         self.redo_button.setEnabled(idle and self.undo_stack.canRedo())
         self.delete_button.setEnabled(idle and self.view.selected is not None)
+        self.text_list.setDragEnabled(idle)
         self.view.set_editable(idle)
 
     def _model_loader(self, name: str, load: Callable[[], Any]) -> Callable[[], Any]:
@@ -584,23 +609,29 @@ class MainWindow(QMainWindow):
 
     def start_detection(self) -> None:
         # A detection run replaces the region list of each page
-        snapshot = lambda pages: [(p, p, "regions", p.regions) for p in pages]
+        snapshot = lambda pages: [(p, p, attr, getattr(p, attr)) for p in pages for attr in ("layout", "texts")]
         self._start_step("detection", load_detector, detect_pages, snapshot)
 
     def start_ocr(self) -> None:
         # An OCR run replaces the text of each text box
-        snapshot = lambda pages: [(p, e, "text", e.text) for p in pages for e in p.texts()]
+        snapshot = lambda pages: [(p, e, "text", e.text) for p in pages for e in p.texts]
         self._start_step("OCR", load_ocr, ocr_pages, snapshot)
+
+    def start_order(self) -> None:
+        # An order run replaces the text list of each page
+        snapshot = lambda pages: [(p, p, "texts", p.texts) for p in pages]
+        self._start_step("order", None, order_pages, snapshot)
 
     def _start_step(
         self,
         name: str,
-        load: Callable[[], Any],
+        load: Callable[[], Any] | None,
         job: Job,
         snapshot: Callable[[list[Page]], list[tuple[Page, object, str, Any]]],
     ) -> None:
-        """Run `job` on the targeted pages in the background. `snapshot` lists
-        the values the run may change, so that the run can be undone."""
+        """Run `job` on the targeted pages in the background (`load`: its
+        model, None if it needs none). `snapshot` lists the values the run may
+        change, so that the run can be undone."""
         targets = self._targets()
         if self.busy or not targets:
             return
@@ -611,11 +642,12 @@ class MainWindow(QMainWindow):
         self.cancel_button.setEnabled(True)
         self.progress_row.show()
 
-        self.worker = PageWorker(name, self._model_loader(name, load), job, targets)
+        loader = self._model_loader(name, load) if load is not None else lambda: None
+        self.worker = PageWorker(name, loader, job, targets)
         self.worker.page_done.connect(self.on_page_done)
         self.worker.finished.connect(self.on_step_finished)
         self.update_buttons()
-        log.info("%s: %d page(s)...", name[0].upper() + name[1:], len(targets))  # "OCR", "Detection"
+        log.info("%s: %d page(s)...", name[0].upper() + name[1:], len(targets))  # "OCR", "Detection", "Order"
         self.worker.start()
 
     def on_page_done(self, index: int) -> None:

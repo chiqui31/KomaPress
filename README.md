@@ -4,7 +4,8 @@ Local, CPU-first manga text detection and OCR with ONNX Runtime.
 
 Current scope: detect **panels, speech bubbles, text boxes and sfx** on every
 page of a chapter (YOLO11 segmentation), correct the text boxes by hand, read
-them with **MangaOCR**, and save everything as JSON.
+them with **MangaOCR**, sort them in reading order, and save everything as
+JSON.
 
 ## Setup
 
@@ -43,8 +44,8 @@ models/
 python main.py
 ```
 
-- **Left**: open a chapter folder, run detection or OCR on all pages or the
-  current page, save, edit tools, page list. Regions and texts already saved
+- **Left**: open a chapter folder, run detection, OCR or ordering on all
+  pages or the current page, save, edit tools, page list. Regions and texts already saved
   in `output/<chapter>.json` are loaded with the chapter.
 - **Middle**: the page with its regions. Mouse wheel zooms, `F` fits the
   page. The bar below the page changes page (first / previous / next / last,
@@ -53,12 +54,27 @@ python main.py
 - **Right**: texts of the current page (click one to select its box), logs,
   and progress with `Cancel`.
 
-Detection and OCR run in the background (pages can be browsed meanwhile,
+Detection, OCR and ordering run in the background (pages can be browsed meanwhile,
 `Cancel` stops after the current page). Each run is a single undo step
 (`Ctrl+Z` restores the pages as they were before it) and is not saved
 automatically: save with `Ctrl+S`.
 OCR reads the box of each text region (straightened first when it is
 rotated); moving, resizing or rotating a box clears its text (run OCR again).
+
+### Reading order
+
+The text list shows the texts in reading order (detection order until
+*Order* runs). *Order* puts each bubble, text and sfx in the region holding
+most of it (texts and sfx: a bubble, else a panel; bubbles: a panel), then
+sorts each level with a recursive X-Y cut (gutters first; top to bottom,
+right to left): panels together with the regions outside any panel, the
+content of each panel, the texts of each bubble. A large uncovered area of
+the page is treated as a missed panel while ordering. Only the order of the
+texts is kept.
+
+The order then belongs to you: drag a row of the text list to move a text
+(undoable). A new box is read last; other edits never reorder. Running
+*Order* again sorts all the texts of the page again, manual moves included.
 
 ### Editing text boxes
 
@@ -74,6 +90,7 @@ default: tick them below the page.
 | Resize | drag a handle of the selected box |
 | Rotate | drag the round handle above the selected box (`Shift`: 15° steps) |
 | Delete | `Delete` or *Delete text box* |
+| Reorder | drag a row of the text list |
 | Undo / redo | `Ctrl+Z` / `Ctrl+Y` |
 | Pan | middle button drag, or `Space` + drag |
 | Save | `Ctrl+S` (*Save \** in red means unsaved edits) |
@@ -83,8 +100,12 @@ included (undo the run to get them back).
 
 ### Saved regions (JSON)
 
-- Panels, bubbles and sfx: `kind`, `conf` and their mask `polygon`.
-- Text: the same, plus a `box` (`center`, `size`, `angle` in degrees,
+Each page stores its `layout` (panels, bubbles and sfx, only used to order
+the texts) and its `texts`, in reading order (the list order is the order).
+No link between regions is saved.
+
+- `layout`: `kind`, `conf` and the mask `polygon` of each region.
+- `texts`: `conf`, `polygon`, a `box` (`center`, `size`, `angle` in degrees,
   clockwise), the OCR `text` (`null` until read) and a `source`.
   - `"model"`: detected; `polygon` is the segmentation mask, and the box is
     fitted to it (rotated when the text is clearly tilted: 5° to 45°,
@@ -103,13 +124,15 @@ komapress/
 ├── config.py            paths and model options
 ├── core/
 │   ├── box.py           rotated text box + its fit to a detected mask
-│   └── chapter.py       Region / TextRegion / Page / Chapter + JSON save / load
+│   ├── chapter.py       Region / TextRegion / Page / Chapter + JSON save / load
+│   └── order.py         reading order of the texts (X-Y cut)
 ├── ai/                  model wrappers (arrays in, plain results out)
 │   ├── detector.py      YOLO11-seg
 │   └── ocr.py           MangaOCR
 ├── pipeline/            steps over pages (run in the background by the GUI)
 │   ├── detection.py
-│   └── ocr.py           crops + batches across pages
+│   ├── ocr.py           crops + batches across pages
+│   └── order.py
 └── gui/                 PySide6
     ├── window.py        main window and panels
     ├── canvas.py        page canvas: zoom, pan, overlays, hover, box editing

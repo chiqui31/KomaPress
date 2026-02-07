@@ -48,7 +48,7 @@ def crop_texts(page: Page) -> list[tuple[TextRegion, np.ndarray | None]]:
     """(text region, grayscale crop) for every text region of `page`; None
     for a box too small to be read."""
     gray = page.load_image(gray=True)
-    return [(r, _crop(gray, r.box)) for r in page.texts()]
+    return [(r, _crop(gray, r.box)) for r in page.texts]
 
 
 def _crop(gray: np.ndarray, box: Box) -> np.ndarray | None:

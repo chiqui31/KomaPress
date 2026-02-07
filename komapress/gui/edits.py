@@ -2,7 +2,10 @@
 
 Box edits change one page, then call `on_done(page, select)` so the window
 redraws that page (switching to it if another page is displayed) and selects
-the given region. `StepRun` records a whole detection / OCR run.
+the given region. `StepRun` records a whole detection / OCR / order run.
+
+Only texts are edited: a new one is read last, a deleted one comes back at
+its place in the reading order, `MoveText` changes its place.
 """
 
 from __future__ import annotations
@@ -24,33 +27,53 @@ class EditCommand(QUndoCommand):
         self.page = page
 
 
-class AddRegion(EditCommand):
-    def __init__(self, on_done: OnDone, page: Page, region: Region) -> None:
-        super().__init__(on_done, page, f"add {region.kind}")
+class AddText(EditCommand):
+    def __init__(self, on_done: OnDone, page: Page, region: TextRegion) -> None:
+        super().__init__(on_done, page, "add text")
         self.region = region
 
     def redo(self) -> None:
-        self.page.regions.append(self.region)
+        self.page.texts.append(self.region)
         self.on_done(self.page, self.region)
 
     def undo(self) -> None:
-        self.page.regions.remove(self.region)
+        self.page.texts.remove(self.region)
         self.on_done(self.page, None)
 
 
-class DeleteRegion(EditCommand):
-    def __init__(self, on_done: OnDone, page: Page, region: Region) -> None:
-        super().__init__(on_done, page, f"delete {region.kind}")
+class DeleteText(EditCommand):
+    def __init__(self, on_done: OnDone, page: Page, region: TextRegion) -> None:
+        super().__init__(on_done, page, "delete text")
         self.region = region
-        self.index = page.regions.index(region)  # undo puts it back in place
+        self.index = page.texts.index(region)  # undo puts it back in place
 
     def redo(self) -> None:
-        self.page.regions.remove(self.region)
+        self.page.texts.remove(self.region)
         self.on_done(self.page, None)
 
     def undo(self) -> None:
-        self.page.regions.insert(self.index, self.region)
+        self.page.texts.insert(self.index, self.region)
         self.on_done(self.page, self.region)
+
+
+class MoveText(EditCommand):
+    """New place of a text in the reading order (`index` in `page.texts`)."""
+
+    def __init__(self, on_done: OnDone, page: Page, region: TextRegion, index: int) -> None:
+        super().__init__(on_done, page, "reorder text")
+        self.region = region
+        self.old, self.new = page.texts.index(region), index
+
+    def _move(self, index: int) -> None:
+        self.page.texts.remove(self.region)
+        self.page.texts.insert(index, self.region)
+        self.on_done(self.page, self.region)
+
+    def redo(self) -> None:
+        self._move(self.new)
+
+    def undo(self) -> None:
+        self._move(self.old)
 
 
 class ChangeRegion(EditCommand):
@@ -78,11 +101,12 @@ class ChangeRegion(EditCommand):
 
 
 # ------------------------------------------------------------------------------
-# Pipeline runs (detection, OCR)
+# Pipeline runs (detection, OCR, order)
 # ------------------------------------------------------------------------------
 
-# (page, object, attribute, old value, new value): `page.regions` for a
-# detection run, `region.text` for an OCR run
+# (page, object, attribute, old value, new value): `page.layout` and
+# `page.texts` for a detection run, `region.text` for an OCR run,
+# `page.texts` for an order run
 Change = tuple[Page, object, str, Any, Any]
 
 

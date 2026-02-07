@@ -31,8 +31,9 @@ def load_detector() -> YoloSeg:
 def detect_page(detector: YoloSeg, page: Page) -> None:
     """Replace the regions of `page` with fresh detections (assigned once,
     at the end: a failed page keeps its previous regions)."""
-    detections = detector.inference(page.load_image())
-    page.regions = [_to_region(d) for d in detections]
+    regions = [_to_region(d) for d in detector.inference(page.load_image())]
+    page.layout = [r for r in regions if not isinstance(r, TextRegion)]
+    page.texts = [r for r in regions if isinstance(r, TextRegion)]  # detection order
 
 
 def _to_region(d: Detection) -> Region:
