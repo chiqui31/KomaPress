@@ -29,7 +29,7 @@ def order_pages(
     started = time.perf_counter()
     for i, page in enumerate(pages):
         if should_stop is not None and should_stop():
-            log.warning("Cancelled after %d/%d page(s)", i, len(pages))
+            log.warning("Canceled after %d/%d page(s)", i, len(pages))
             break
         try:
             order_page(page)

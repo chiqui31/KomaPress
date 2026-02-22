@@ -64,13 +64,16 @@ rotated); moving, resizing or rotating a box clears its text (run OCR again).
 ### Reading order
 
 The text list shows the texts in reading order (detection order until
-*Order* runs). *Order* puts each bubble, text and sfx in the region holding
-most of it (texts and sfx: a bubble, else a panel; bubbles: a panel), then
-sorts each level with a recursive X-Y cut (gutters first; top to bottom,
-right to left): panels together with the regions outside any panel, the
-content of each panel, the texts of each bubble. A large uncovered area of
-the page is treated as a missed panel while ordering. Only the order of the
-texts is kept.
+*Order* runs). *Order* puts each bubble and text in the region holding most
+of it (texts: a bubble, else a panel; bubbles: a panel; sfx are left out),
+then sorts each level with a recursive X-Y cut (gutters first; top to
+bottom, right to left): panels together with the regions outside any panel,
+the content of each panel, the texts of each bubble. Regions outside any
+panel in the page margin (titles, teasers, ads, footnotes) are read last. A
+large uncovered area of the page holding text is treated as a missed panel
+while ordering. A panel whose content is mostly tilted (a phone screen drawn
+at an angle) is sorted as if turned upright. Only the order of the texts is
+kept.
 
 The order then belongs to you: drag a row of the text list to move a text
 (undoable). A new box is read last; other edits never reorder. Running

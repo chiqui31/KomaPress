@@ -19,7 +19,7 @@ Each model is loaded on its first run (ordering needs none). The text list
 lists the texts in reading order: detection order until Order runs. The
 order then belongs to the user: rows can be dragged (undoable), a new box is
 read last, other edits never reorder; running Order again resorts them all. A run is one undo step (`StepRun`,
-also when cancelled: it holds the finished pages) and is not saved by itself.
+also when canceled: it holds the finished pages) and is not saved by itself.
 
 [Editing]
 Text boxes only (EDIT_KIND): other kinds are shown, never edited. Every edit
@@ -528,7 +528,7 @@ class MainWindow(QMainWindow):
     # Texts --------------------------------------------------------------------
 
     def update_text_list(self, page: Page | None) -> None:
-        """One row per text box of the page: "n. text", greyed when not read."""
+        """One row per text box of the page: "n. text", grayed when not read."""
         self.text_rows = list(page.texts) if page else []
         self.text_list.blockSignals(True)
         self.text_list.clear()
@@ -660,7 +660,7 @@ class MainWindow(QMainWindow):
         if self.worker is not None:
             self.worker.requestInterruption()
             self.cancel_button.setEnabled(False)
-            log.info("Cancelling after the current page...")
+            log.info("Canceling after the current page...")
 
     def on_step_finished(self) -> None:
         if self.worker is None:  # already handled by closeEvent

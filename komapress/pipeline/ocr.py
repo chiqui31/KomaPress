@@ -10,7 +10,7 @@ in grayscale. The model then letterboxes the crop. A box too small to be read
 [Batching]
 Crops of several pages share a batch (OCR_BATCH_SIZE boxes per model call), so
 pages with only a few boxes do not waste calls. A page gets its texts only
-when all its boxes are read (all-or-nothing, like detection): a cancelled or
+when all its boxes are read (all-or-nothing, like detection): a canceled or
 failed page keeps its previous texts. Cancellation is checked between batches.
 """
 
@@ -133,7 +133,7 @@ def ocr_pages(
 
     def stopped() -> bool:
         if should_stop is not None and should_stop():
-            log.warning("Cancelled after %d/%d page(s)", n_finished, len(pages))
+            log.warning("Canceled after %d/%d page(s)", n_finished, len(pages))
             return True
         return False
 
