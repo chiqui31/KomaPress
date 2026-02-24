@@ -8,8 +8,11 @@ Coordinates are pixels of the original image file.
     Region       panel, bubble or sfx: a mask polygon, nothing else
     TextRegion   text: its mask polygon + a `Box` (rotated rectangle, see
                  core/box.py) that the user edits and OCR reads, + the text
+                 and its confidence
 A text box drawn or edited by the user has no mask any more: its polygon is
-the 4 corners of its box, and its confidence 1.0.
+the 4 corners of its box, and its confidence 1.0. Likewise a text typed or
+confirmed by the user has the text confidence 1.0; a text read below
+OCR_FLAG_CONF is doubtful until then.
 
 [Page]
     layout   panels, bubbles and sfx: shapes only, to help ordering
@@ -17,11 +20,22 @@ the 4 corners of its box, and its confidence 1.0.
 The reading order belongs to the user: the Order step (core/order.py) sorts
 `texts` from the layout, then the user may reorder them by hand. No link
 between regions is kept (texts are edited freely: none could stay right).
+
+[JSON]
+A chapter is saved in its own folder, next to the images: `<folder name>.json`
+by default, or the file it was loaded from. Pages are matched to the images
+by file name; the images are never copied into it. On load:
+    saved page, no image    warning; its regions are dropped at the next save
+    image, no saved page    info; a new page without regions
+    image size changed      warning when the image is first loaded (likely
+                            replaced by another one with the same name); the
+                            saved regions are kept as they are
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,7 +43,10 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from komapress import config
 from komapress.core.box import Box
+
+log = logging.getLogger("komapress")
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 
@@ -63,11 +80,17 @@ class TextRegion(Region):
     box: Box
     source: str = "model"    # "model" (detected) or "user" (drawn / edited)
     text: str | None = None  # OCR result (None: not read yet)
+    text_conf: float | None = None  # OCR confidence (1.0: checked by the user)
 
     @classmethod
     def drawn(cls, box: Box) -> TextRegion:
         """Text box drawn by the user: no mask, confidence 1.0."""
         return cls("text", 1.0, box.corners(), box, source="user")
+
+    @property
+    def doubtful(self) -> bool:
+        """Read below OCR_FLAG_CONF and not checked by the user yet."""
+        return self.text_conf is not None and self.text_conf < config.OCR_FLAG_CONF
 
     def to_dict(self) -> dict:
         """No "kind": a page's `texts` hold texts only."""
@@ -77,12 +100,15 @@ class TextRegion(Region):
             "source": self.source,
             "box": self.box.to_dict(),
             "text": self.text,
+            "text_conf": None if self.text_conf is None else round(self.text_conf, 4),
         }
 
     @staticmethod
     def from_dict(data: dict) -> TextRegion:
+        """`text_conf` is absent from files saved before it existed."""
         return TextRegion("text", data["conf"], np.asarray(data["polygon"], np.float32),
-                          Box.from_dict(data["box"]), data["source"], data["text"])
+                          Box.from_dict(data["box"]), data["source"], data["text"],
+                          data.get("text_conf"))
 
 
 class Page:
@@ -114,7 +140,11 @@ class Page:
         image = cv2.imdecode(data, flags) if data.size else None
         if image is None:
             raise ValueError(f"Could not decode image: '{self.path}'")
-        self.height, self.width = image.shape[:2]
+        height, width = image.shape[:2]
+        if self.width and (width, height) != (self.width, self.height):
+            log.warning("%s: image is %dx%d, saved as %dx%d (replaced?): its regions may not fit",
+                        self.filename, width, height, self.width, self.height)
+        self.height, self.width = height, width
         return image if gray else cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
 
@@ -128,6 +158,7 @@ class Chapter:
             raise FileNotFoundError(f"Chapter folder not found: '{self.folder}'")
         files = [p for p in self.folder.iterdir() if p.suffix.lower() in IMAGE_EXTENSIONS]
         self.pages = [Page(p) for p in sorted(files, key=_natural_sort_key)]
+        self.json_path = self.folder / f"{self.name}.json"  # see [JSON]
 
     @property
     def name(self) -> str:
@@ -137,9 +168,8 @@ class Chapter:
     # JSON
     # --------------------------------------------------------------------------
 
-    def save_json(self, path: str | Path) -> None:
+    def save_json(self) -> None:
         data = {
-            "folder": str(self.folder),
             "pages": [
                 {
                     "file": page.filename,
@@ -151,23 +181,38 @@ class Chapter:
                 for page in self.pages
             ],
         }
-        path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        self.json_path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
 
     @classmethod
     def load_json(cls, path: str | Path) -> Chapter:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-        chapter = cls(data["folder"])
+        """The chapter of a saved JSON: the images of its folder, with the saved
+        regions; it is saved back to the same file."""
+        path = Path(path).resolve()
+        data = json.loads(path.read_text(encoding="utf-8"))
+        chapter = cls(path.parent)
+        chapter.json_path = path
         by_name = {p.filename: p for p in chapter.pages}
+        missing = []
         for entry in data["pages"]:
-            page = by_name.get(entry["file"])
+            page = by_name.pop(entry["file"], None)
             if page is None:
-                continue  # image removed from the folder since the run
+                missing.append(entry["file"])
+                continue
             page.width, page.height = entry["width"], entry["height"]
             page.layout = [Region.from_dict(r) for r in entry["layout"]]
             page.texts = [TextRegion.from_dict(t) for t in entry["texts"]]
+        if missing:
+            log.warning("%d saved page(s) without image (%s): their regions are dropped at the next save",
+                        len(missing), _names(missing))
+        if by_name:
+            log.info("%d image(s) not saved yet (%s): new pages without regions",
+                     len(by_name), _names(list(by_name)))
         return chapter
+
+
+def _names(files: list[str], shown: int = 3) -> str:
+    """First file names of a list, for a log line."""
+    return ", ".join(files[:shown]) + (", …" if len(files) > shown else "")
 
 
 def _natural_sort_key(path: Path) -> list[int | str]:

@@ -14,7 +14,8 @@
     drag the round handle         rotate it around its center (+ Shift: 15° steps)
     Escape                        deselect
 Hovering a region highlights it and shows its confidence (the color gives its
-kind).
+kind), and for a read text its OCR confidence. A doubtful text (see
+core/chapter.py) is drawn filled.
 
 [Edits]
 The canvas never changes the page data itself: it previews a drag and emits a
@@ -64,6 +65,7 @@ COLORS = {
     "text": QColor(235, 50, 50),
 }
 FILL_ALPHA = 40          # 0-255, polygon fill opacity
+DOUBT_FILL_ALPHA = 120   # 0-255, fill opacity of a doubtful text
 LINE_WIDTH = 2           # outline width in screen pixels
 HOVER_LINE_WIDTH = 4     # outline width of the region under the mouse / selected
 HOVER_FONT_SIZE = 10     # points, confidence label of the hovered region
@@ -255,7 +257,7 @@ class PageCanvas(QGraphicsView):
         item = QGraphicsPolygonItem(to_qpolygon(e.polygon))
         item.setPen(self._pen(color, LINE_WIDTH))
         fill = QColor(color)
-        fill.setAlpha(FILL_ALPHA)
+        fill.setAlpha(DOUBT_FILL_ALPHA if isinstance(e, TextRegion) and e.doubtful else FILL_ALPHA)
         item.setBrush(fill)
         self.scene().addItem(item)
         self.items_by_region[e] = item
@@ -327,7 +329,10 @@ class PageCanvas(QGraphicsView):
         e = self.regions[item]
         color = item.pen().color()
         item.setPen(self._pen(color, HOVER_LINE_WIDTH))
-        self.hover_label.set_text(f"{e.conf:.2f}", color)
+        label = f"{e.conf:.2f}"
+        if isinstance(e, TextRegion) and e.text_conf is not None:
+            label += f"  OCR {e.text_conf:.2f}"
+        self.hover_label.set_text(label, color)
         self.hover_label.setPos(item.polygon().boundingRect().topLeft())
         self.hover_label.show()
 

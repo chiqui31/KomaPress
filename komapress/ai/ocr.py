@@ -1,7 +1,8 @@
 """MangaOCR encoder-decoder ONNX wrapper (batched recognition).
 
-MangaOCR.inference_batch(crops) -> list[str], one string per crop (same order).
-Crops are grayscale, taken from the original page and resized to 224x224.
+MangaOCR.inference_batch(crops) -> list[Reading(text, conf)], one per crop
+(same order). Crops are grayscale, taken from the original page and stretched
+to 224x224 (no padding: the aspect ratio is not kept).
 
 ONNX I/O
   Encoder
@@ -15,22 +16,35 @@ ONNX I/O
 *V: vocabulary size (one token per line in vocab.txt, line number = token id)
 
 Greedy decoding: a line stops at the end token, or when it emits the same token
-REPEAT_LIMIT times in a row (stuck loop).
+REPEAT_LIMIT times in a row (stuck loop). Its confidence is the mean
+probability of the tokens it chose (end token included), 0 for a stuck loop.
+
+[Text normalization]
+NFKC (full-width ASCII -> half-width, half-width kana -> full-width, '…' ->
+'...'), then one form per sign: dots for ellipses and middle-dot runs, '~' for
+wave dashes, 'ー' for dashes, “” for 〝〟. Whitespace is dropped, and a run of
+one character longer than RUN_KEEP is cut to RUN_KEEP.
 """
 
 from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 from collections.abc import Sequence
 from pathlib import Path
-from typing import cast
+from typing import NamedTuple, cast
 
 import cv2
 import numpy as np
 import onnxruntime as ort
 
 log = logging.getLogger("komapress")
+
+
+class Reading(NamedTuple):
+    text: str
+    conf: float  # mean probability of the chosen tokens
 
 
 class MangaOCR:
@@ -50,13 +64,17 @@ class MangaOCR:
 
     # Stuck-loop guard: REPEAT_LIMIT identical tokens in a row stop the row, and
     # the repetition is cut back to REPEAT_KEEP tokens.
-    REPEAT_LIMIT = 10
+    REPEAT_LIMIT = 20
     REPEAT_KEEP = 3
 
-    # Text normalization: baseline (…) / midline (⋯) ellipses and two-dot
-    # leader (‥) -> ASCII dots; runs of middle dots (・・・) -> same count of '.'
-    ELLIPSES = str.maketrans({"…": "...", "⋯": "...", "‥": ".."})
-    DOT_RUN = re.compile(r"[・･.]{2,}")
+    # Text normalization (after NFKC): midline ellipsis (⋯) -> ASCII dots,
+    # wave dashes -> '~', dashes -> 'ー', vertical quotes -> curly quotes;
+    # runs of middle dots (・・・) -> same count of '.'
+    SIGNS = str.maketrans({"⋯": "...", "〜": "~", "〰": "~", "―": "ー", "—": "ー", "─": "ー",
+                           "〝": "“", "〟": "”"})
+    DOT_RUN = re.compile(r"[・.]{2,}")
+    RUN_KEEP = 3
+    LONG_RUN = re.compile(r"(.)\1{%d,}" % RUN_KEEP)
 
     def __init__(self, model_dir: Path) -> None:
         files = [model_dir / f for f in (self.ENCODER_FILE, self.DECODER_FILE, self.VOCAB_FILE)]
@@ -80,15 +98,15 @@ class MangaOCR:
     # Public API
     # --------------------------------------------------------------------------
 
-    def inference_batch(self, crops: Sequence[np.ndarray]) -> list[str]:
-        """OCR several crops at once (one string each, same order)."""
+    def inference_batch(self, crops: Sequence[np.ndarray]) -> list[Reading]:
+        """OCR several crops at once (one reading each, same order)."""
         if not crops:
             return []
         enc = self._encode(crops)
-        sequences = self._generate(enc)
-        return [self._tokens_to_text(seq) for seq in sequences]
+        sequences, confs = self._generate(enc)
+        return [Reading(self._tokens_to_text(seq), conf) for seq, conf in zip(sequences, confs)]
 
-    def inference(self, crop: np.ndarray) -> str:
+    def inference(self, crop: np.ndarray) -> Reading:
         """Run OCR on a single crop."""
         return self.inference_batch([crop])[0]
 
@@ -126,20 +144,27 @@ class MangaOCR:
     # Decoding
     # --------------------------------------------------------------------------
 
-    def _generate(self, enc: np.ndarray, max_len: int | None = None) -> list[list[int]]:
+    def _generate(self, enc: np.ndarray, max_len: int | None = None
+                  ) -> tuple[list[list[int]], list[float]]:
         """Greedy decoding of all rows in lockstep (one decoder call per token
-        for the whole batch). Rows that emit EOS or fall into a loop leave the batch."""
+        for the whole batch). Rows that emit EOS or fall into a loop leave the
+        batch. Returns the token ids and the confidence of each row."""
         max_len = max_len or self.MAX_OUTPUT_LENGTH
         rows = np.arange(len(enc))  # original index of each active row
         ids = np.full((len(enc), 1), self.SOS_TOKEN_ID, np.int64)
         sequences: list[list[int]] = [[] for _ in rows]
+        prob_sum = np.zeros(len(enc))  # by original index
+        steps = np.zeros(len(enc))
         looped = 0
 
         for _ in range(max_len):
             logits = cast(np.ndarray, self.decoder.run(
                 ["logits"], {"input_ids": ids, "encoder_hidden_states": enc}
-            )[0])
-            next_ids = logits[:, -1].argmax(axis=-1).astype(np.int64)
+            )[0])[:, -1]
+            next_ids = logits.argmax(axis=-1).astype(np.int64)
+            # softmax probability of the argmax: 1 / sum(exp(logit - max logit))
+            prob_sum[rows] += 1.0 / np.exp(logits - logits.max(axis=-1, keepdims=True)).sum(axis=-1)
+            steps[rows] += 1
             ids = np.concatenate([ids, next_ids[:, None]], axis=1)
 
             eos = next_ids == self.EOS_TOKEN_ID
@@ -152,6 +177,7 @@ class MangaOCR:
                 seq = ids[r].tolist()
                 if stuck[r]:  # the run is exactly REPEAT_LIMIT long: keep REPEAT_KEEP
                     del seq[len(seq) - self.REPEAT_LIMIT + self.REPEAT_KEEP:]
+                    prob_sum[rows[r]] = 0.0
                     looped += 1
                 sequences[rows[r]] = seq
             ids, rows, enc = ids[~done], rows[~done], enc[~done]
@@ -162,7 +188,7 @@ class MangaOCR:
             sequences[rows[r]] = ids[r].tolist()
         if looped:
             log.warning("OCR: cut %d degenerate generation(s).", looped)
-        return sequences
+        return sequences, (prob_sum / steps).tolist()
 
     def _stuck(self, ids: np.ndarray) -> np.ndarray:
         """(B,) True where the last REPEAT_LIMIT tokens are all the same."""
@@ -180,9 +206,10 @@ class MangaOCR:
         return self._clean_text("".join(self.chars[i] for i in token_ids))
 
     def _clean_text(self, text: str) -> str:
-        """Drop whitespace, convert ellipsis symbols to ASCII dots."""
-        text = "".join(text.translate(self.ELLIPSES).split())
-        return self.DOT_RUN.sub(lambda m: "." * len(m.group()), text)
+        """See [Text normalization]."""
+        text = "".join(unicodedata.normalize("NFKC", text).translate(self.SIGNS).split())
+        text = self.DOT_RUN.sub(lambda m: "." * len(m.group()), text)
+        return self.LONG_RUN.sub(lambda m: m.group(1) * self.RUN_KEEP, text)
 
     # --------------------------------------------------------------------------
     # Vocabulary + startup check

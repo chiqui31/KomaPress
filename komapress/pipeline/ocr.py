@@ -4,8 +4,9 @@
 The box of each text region (not its mask), CROP_MARGIN pixels wider on each
 side, cut out upright (`warpAffine`: a rotated box is straightened, pixels
 outside the page repeat the border) from the page decoded at true resolution
-in grayscale. The model then letterboxes the crop. A box too small to be read
-(MIN_CROP_LONG / MIN_CROP_SHORT) gets an empty text.
+in grayscale. The model then stretches the crop to its input square. A box
+too small to be read (MIN_CROP_LONG / MIN_CROP_SHORT) gets an empty text and
+no confidence.
 
 [Batching]
 Crops of several pages share a batch (OCR_BATCH_SIZE boxes per model call), so
@@ -73,7 +74,7 @@ class _PageJob:
     """A page waiting for all its boxes to be read."""
     index: int                                   # in `pages`
     page: Page
-    texts: dict[TextRegion, str] = field(default_factory=dict)
+    texts: dict[TextRegion, tuple[str, float | None]] = field(default_factory=dict)  # text, conf
     remaining: int = 0                           # boxes still in the queue
     failed: bool = False
 
@@ -95,8 +96,8 @@ def ocr_pages(
 
     def finish(job: _PageJob) -> None:
         nonlocal n_finished
-        for e, text in job.texts.items():
-            e.text = text  # all at once, at the end
+        for e, (text, conf) in job.texts.items():
+            e.text, e.text_conf = text, conf  # all at once, at the end
         n_finished += 1
         log.info("[%d/%d] %s: %d text box(es)", job.index + 1, len(pages), job.page.filename,
                  len(job.texts))
@@ -118,15 +119,15 @@ def ocr_pages(
         if not chunk:
             return
         try:
-            texts = ocr.inference_batch([crop for _, _, crop in chunk])
+            readings = ocr.inference_batch([crop for _, _, crop in chunk])
         except Exception as exc:
             for job, _, _ in chunk:
                 fail(job, exc)
             return
         n_boxes += len(chunk)
         n_batches += 1
-        for (job, e, _), text in zip(chunk, texts):
-            job.texts[e] = text
+        for (job, e, _), reading in zip(chunk, readings):
+            job.texts[e] = reading
             job.remaining -= 1
             if job.remaining == 0 and not job.failed:
                 finish(job)
@@ -148,7 +149,7 @@ def ocr_pages(
             continue
         for e, crop in crops:
             if crop is None:
-                job.texts[e] = ""  # too small to be read
+                job.texts[e] = ("", None)  # too small to be read
             else:
                 queue.append((job, e, crop))
                 job.remaining += 1

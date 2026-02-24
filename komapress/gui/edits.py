@@ -5,7 +5,8 @@ redraws that page (switching to it if another page is displayed) and selects
 the given region. `StepRun` records a whole detection / OCR / order run.
 
 Only texts are edited: a new one is read last, a deleted one comes back at
-its place in the reading order, `MoveText` changes its place.
+its place in the reading order, `MoveText` changes its place, `EditText` its
+text (typed or confirmed: checked by the user).
 """
 
 from __future__ import annotations
@@ -80,17 +81,39 @@ class ChangeRegion(EditCommand):
     """New box for a text region: it becomes a "user" region (its mask is
     dropped: polygon = box corners, confidence 1.0) and loses its OCR text,
     which no longer matches the box (undo brings all of them back)."""
-    FIELDS = ("box", "polygon", "conf", "source", "text")
+    FIELDS = ("box", "polygon", "conf", "source", "text", "text_conf")
 
     def __init__(self, on_done: OnDone, page: Page, region: TextRegion, text: str, box: Box) -> None:
         super().__init__(on_done, page, text)
         self.region = region
         self.old = {f: getattr(region, f) for f in self.FIELDS}
-        self.new = {"box": box, "polygon": box.corners(), "conf": 1.0, "source": "user", "text": None}
+        self.new = {"box": box, "polygon": box.corners(), "conf": 1.0, "source": "user", "text": None,
+                    "text_conf": None}
 
     def _apply(self, values: dict) -> None:
         for name, value in values.items():
             setattr(self.region, name, value)
+        self.on_done(self.page, self.region)
+
+    def redo(self) -> None:
+        self._apply(self.new)
+
+    def undo(self) -> None:
+        self._apply(self.old)
+
+
+class EditText(EditCommand):
+    """New text for a text region, typed or confirmed by the user: its text
+    confidence becomes 1.0 (checked)."""
+
+    def __init__(self, on_done: OnDone, page: Page, region: TextRegion, text: str) -> None:
+        super().__init__(on_done, page, "edit text")
+        self.region = region
+        self.old = (region.text, region.text_conf)
+        self.new = (text, 1.0)
+
+    def _apply(self, values: tuple[str | None, float | None]) -> None:
+        self.region.text, self.region.text_conf = values
         self.on_done(self.page, self.region)
 
     def redo(self) -> None:
@@ -105,7 +128,8 @@ class ChangeRegion(EditCommand):
 # ------------------------------------------------------------------------------
 
 # (page, object, attribute, old value, new value): `page.layout` and
-# `page.texts` for a detection run, `region.text` for an OCR run,
+# `page.texts` for a detection run, `region.text` and `region.text_conf` for
+# an OCR run,
 # `page.texts` for an order run
 Change = tuple[Page, object, str, Any, Any]
 

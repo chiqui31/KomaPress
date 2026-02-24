@@ -2,12 +2,12 @@
 texts and logs on the right.
 
 [Layout]
-    left     Open chapter / scope (all pages or current page) + Detect, OCR, Order /
-             Save, Edit (undo / redo, delete), page list, current page info
+    left     Open chapter (folder) or Open JSON / scope (all pages or current page) + Detect, OCR, Order /
+             Save, Export texts (core/export.py), Edit (undo / redo, delete), page list, current page info
     middle   page canvas (`canvas.PageCanvas`), below it: first / previous
              page, kind checkboxes + fit page, next / last page
     right    texts of the current page in reading order (click: select the
-             box; drag: reorder), log console
+             box; double-click: edit the text; drag: reorder), log console
              (records of the "komapress" logger), progress + Cancel (only
              while a step runs)
 
@@ -28,6 +28,9 @@ may switch to the page the edit belongs to. An edited region becomes a "user"
 region. Unsaved edits are signalled on the Save button and in the title (*),
 and offered to be saved before opening another chapter or closing.
 Moving, resizing or rotating a box clears its OCR text and drops its mask.
+Editing a text (double-click its row; confirming it unchanged counts) marks
+it checked. A doubtful text (read below OCR_FLAG_CONF, not checked yet) has a
+red row and a filled box.
 """
 
 from __future__ import annotations
@@ -42,15 +45,18 @@ from PySide6.QtCore import QModelIndex, QObject, QRectF, QSize, Qt, QTimer, Sign
 from PySide6.QtGui import QColor, QFont, QKeySequence, QShortcut, QUndoStack
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QListWidget,
-    QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QStyle,
+    QInputDialog, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QStyle,
     QToolButton, QVBoxLayout, QWidget,
 )
 
 from komapress import config
 from komapress.core.box import Box
 from komapress.core.chapter import Chapter, Page, Region, TextRegion
+from komapress.core.export import EXPORT_FORMATS, export_texts
 from komapress.gui.canvas import KINDS, PageCanvas, to_pixmap
-from komapress.gui.edits import AddText, Change, ChangeRegion, DeleteText, EditCommand, MoveText, StepRun
+from komapress.gui.edits import (
+    AddText, Change, ChangeRegion, DeleteText, EditCommand, EditText, MoveText, StepRun,
+)
 from komapress.gui.worker import Job, PageWorker
 from komapress.pipeline.detection import detect_pages, load_detector
 from komapress.pipeline.ocr import load_ocr, ocr_pages
@@ -78,6 +84,7 @@ EDIT_HINT = ("Drag: new text box. Click a text box: select it, drag it to move i
              "Pan: middle button or Space + drag.")
 SAVE_DIRTY_STYLE = "QPushButton { font-weight: bold; color: #c62828; }"
 NO_TEXT_COLOR = QColor(150, 150, 150)  # text list: box not read yet
+DOUBT_COLOR = QColor(255, 210, 210)    # text list: background of a doubtful text
 
 
 # ------------------------------------------------------------------------------
@@ -149,6 +156,7 @@ class MainWindow(QMainWindow):
             ("Ctrl+Y", self.redo), ("Ctrl+Shift+Z", self.redo),
             ("Ctrl+Q", self.close),  # StandardKey.Quit is empty on Windows
             (QKeySequence.StandardKey.Open, self.choose_chapter),
+            ("Ctrl+Shift+O", self.choose_json),
             (QKeySequence.StandardKey.Save, self.save_chapter),
         ):
             QShortcut(QKeySequence(key), self, slot)
@@ -165,6 +173,12 @@ class MainWindow(QMainWindow):
         self.open_button = QPushButton("Open chapter…")
         self.open_button.setToolTip("Folder of page images (Ctrl+O)")
         self.open_button.clicked.connect(self.choose_chapter)
+        self.open_json_button = QPushButton("Open JSON…")
+        self.open_json_button.setToolTip("Saved chapter: its images are the ones of its folder (Ctrl+Shift+O)")
+        self.open_json_button.clicked.connect(self.choose_json)
+        open_row = QHBoxLayout()
+        open_row.addWidget(self.open_button)
+        open_row.addWidget(self.open_json_button)
 
         self.scope_box = QComboBox()
         self.scope_box.addItems(["All pages", "Current page"])  # first item = default
@@ -185,8 +199,15 @@ class MainWindow(QMainWindow):
         step_row.addWidget(self.order_button)
 
         self.save_button = QPushButton("Save")
-        self.save_button.setToolTip("Write output/<chapter>.json (Ctrl+S)")
+        self.save_button.setToolTip("Write the chapter's JSON, in its folder (Ctrl+S)")
         self.save_button.clicked.connect(self.save_chapter)
+        self.export_button = QPushButton("Export texts…")
+        self.export_button.setToolTip("Write the texts in reading order to a .txt or .csv file "
+                                      "(for manual translation; unsaved edits included)")
+        self.export_button.clicked.connect(self.export_chapter_texts)
+        save_row = QHBoxLayout()
+        save_row.addWidget(self.save_button)
+        save_row.addWidget(self.export_button)
 
         # Edit (text boxes): undo / redo, delete
         self.undo_button = QPushButton("Undo")
@@ -216,12 +237,12 @@ class MainWindow(QMainWindow):
         panel.setMinimumWidth(LEFT_MIN_WIDTH)
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(6, 6, 6, 6)
-        layout.addWidget(self.open_button)
+        layout.addLayout(open_row)
         layout.addSpacing(8)
         layout.addWidget(self.scope_box)
         layout.addLayout(step_row)
         layout.addSpacing(8)
-        layout.addWidget(self.save_button)
+        layout.addLayout(save_row)
         layout.addSpacing(12)
         layout.addWidget(QLabel("Edit text boxes"))
         layout.addLayout(undo_row)
@@ -238,7 +259,9 @@ class MainWindow(QMainWindow):
         self.text_list.setWordWrap(True)
         self.text_list.currentRowChanged.connect(self.on_text_row_chosen)
         self.text_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
-        self.text_list.setToolTip("Reading order: drag a row to move the text")
+        self.text_list.itemDoubleClicked.connect(self.on_text_row_edit)
+        self.text_list.setToolTip("Reading order: drag a row to move the text, "
+                                  "double-click it to edit (or confirm) the text")
         self.text_list.model().rowsMoved.connect(self.on_text_rows_moved)
         texts = QWidget()
         texts_layout = QVBoxLayout(texts)
@@ -347,19 +370,28 @@ class MainWindow(QMainWindow):
         if folder:
             self.open_chapter(Path(folder))
 
-    def open_chapter(self, folder: Path) -> None:
-        """Load the images of `folder`, with the regions of its saved JSON if
-        there is one."""
+    def choose_json(self) -> None:
+        if self.busy or not self.maybe_save():
+            return
+        start = str(self.chapter.folder) if self.chapter else str(config.ROOT_DIR)
+        path, _ = QFileDialog.getOpenFileName(self, "Open saved chapter", start, "Chapter (*.json)")
+        if path:
+            self.open_chapter(Path(path))
+
+    def open_chapter(self, path: Path) -> None:
+        """Load a chapter: a folder of images, with the regions of its JSON
+        (`<folder name>.json` inside it) if there is one, or a JSON file."""
         try:
-            chapter = Chapter(folder)
-            json_path = self.json_path(chapter)
-            if json_path.is_file():
-                saved = Chapter.load_json(json_path)
-                if saved.folder == chapter.folder:  # same name, other folder: ignore it
-                    chapter = saved
-                    log.info("Loaded regions from %s", json_path)
+            if path.is_dir():
+                chapter = Chapter(path)
+                if chapter.json_path.is_file():
+                    chapter = Chapter.load_json(chapter.json_path)
+            else:
+                chapter = Chapter.load_json(path)
+            if chapter.json_path.is_file():
+                log.info("Loaded regions from %s", chapter.json_path)
         except Exception as exc:
-            log.error("Could not open %s: %s", folder, exc)
+            log.error("Could not open %s: %s", path, exc)
             return
         log.info("%s: %d page(s)", chapter.name, len(chapter.pages))
         self.set_chapter(chapter)
@@ -385,22 +417,36 @@ class MainWindow(QMainWindow):
             self.page_info.setText("No page in this folder." if chapter else
                                    "Open a chapter folder to start (Ctrl+O).")
 
-    @staticmethod
-    def json_path(chapter: Chapter) -> Path:
-        return config.OUTPUT_DIR / f"{chapter.name}.json"
-
     def save_chapter(self) -> bool:
         if self.chapter is None or self.busy:
             return False
-        path = self.json_path(self.chapter)
+        path = self.chapter.json_path
         try:
-            self.chapter.save_json(path)
+            self.chapter.save_json()
         except OSError as exc:
             log.error("Could not save %s: %s", path, exc)
             return False
         self.undo_stack.setClean()
         log.info("Saved %s", path)
         return True
+
+    def export_chapter_texts(self) -> None:
+        if self.chapter is None or self.busy:
+            return
+        start = str(self.chapter.folder / f"{self.chapter.name}.txt")
+        path, chosen = QFileDialog.getSaveFileName(self, "Export texts", start,
+                                                   "Text (*.txt);;CSV spreadsheet (*.csv)")
+        if not path:
+            return
+        path = Path(path)
+        if path.suffix.lower() not in EXPORT_FORMATS:  # no extension typed: the chosen filter's
+            path = path.with_name(path.name + (".csv" if "csv" in chosen else ".txt"))
+        try:
+            export_texts(self.chapter, path)
+        except OSError as exc:
+            log.error("Could not export %s: %s", path, exc)
+            return
+        log.info("Exported the texts to %s", path)
 
     def maybe_save(self) -> bool:
         """Offer to save unsaved edits. False if the user cancels."""
@@ -528,7 +574,8 @@ class MainWindow(QMainWindow):
     # Texts --------------------------------------------------------------------
 
     def update_text_list(self, page: Page | None) -> None:
-        """One row per text box of the page: "n. text", grayed when not read."""
+        """One row per text box of the page: "n. text", grayed when not read,
+        red when doubtful."""
         self.text_rows = list(page.texts) if page else []
         self.text_list.blockSignals(True)
         self.text_list.clear()
@@ -537,6 +584,8 @@ class MainWindow(QMainWindow):
                                    f"{n}. (empty)" if e.text == "" else f"{n}. (not read)")
             if not e.text:
                 item.setForeground(NO_TEXT_COLOR)
+            if e.doubtful:
+                item.setBackground(DOUBT_COLOR)
             self.text_list.addItem(item)
         selected = self.view.selected
         self.text_list.setCurrentRow(self.text_rows.index(selected) if selected in self.text_rows else -1)
@@ -556,6 +605,16 @@ class MainWindow(QMainWindow):
         if 0 <= row < len(self.text_rows):
             self.kind_boxes[EDIT_KIND].setChecked(True)  # hidden boxes can't be selected
             self.view.select(self.text_rows[row])
+
+    def on_text_row_edit(self, item: QListWidgetItem) -> None:
+        row = self.text_list.row(item)
+        page = self.current_page
+        if page is None or self.busy or not 0 <= row < len(self.text_rows):
+            return
+        region = self.text_rows[row]
+        text, ok = QInputDialog.getText(self, "Edit text", f"Text {row + 1}:", text=region.text or "")
+        if ok:
+            self._push(EditText(self.page_edited, page, region, text.strip()))
 
     def delete_selected(self) -> None:
         region = self.view.selected
@@ -580,11 +639,13 @@ class MainWindow(QMainWindow):
         has_pages = bool(self.chapter and self.chapter.pages)
         idle = not self.busy
         self.open_button.setEnabled(idle)
+        self.open_json_button.setEnabled(idle)
         self.detect_button.setEnabled(has_pages and idle)
         self.ocr_button.setEnabled(has_pages and idle)
         self.order_button.setEnabled(has_pages and idle)
         self.scope_box.setEnabled(has_pages and idle)
         self.save_button.setEnabled(self.chapter is not None and idle)
+        self.export_button.setEnabled(self.chapter is not None and idle)
         self.undo_button.setEnabled(idle and self.undo_stack.canUndo())
         self.redo_button.setEnabled(idle and self.undo_stack.canRedo())
         self.delete_button.setEnabled(idle and self.view.selected is not None)
@@ -613,8 +674,9 @@ class MainWindow(QMainWindow):
         self._start_step("detection", load_detector, detect_pages, snapshot)
 
     def start_ocr(self) -> None:
-        # An OCR run replaces the text of each text box
-        snapshot = lambda pages: [(p, e, "text", e.text) for p in pages for e in p.texts]
+        # An OCR run replaces the text (and its confidence) of each text box
+        snapshot = lambda pages: [(p, e, attr, getattr(e, attr)) for p in pages for e in p.texts
+                                  for attr in ("text", "text_conf")]
         self._start_step("OCR", load_ocr, ocr_pages, snapshot)
 
     def start_order(self) -> None:

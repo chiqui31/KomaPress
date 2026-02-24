@@ -44,15 +44,15 @@ models/
 python main.py
 ```
 
-- **Left**: open a chapter folder, run detection, OCR or ordering on all
-  pages or the current page, save, edit tools, page list. Regions and texts already saved
-  in `output/<chapter>.json` are loaded with the chapter.
+- **Left**: open a chapter (its folder of images, or its saved JSON), run
+  detection, OCR or ordering on all pages or the current page, save, export
+  the texts, edit tools, page list.
 - **Middle**: the page with its regions. Mouse wheel zooms, `F` fits the
   page. The bar below the page changes page (first / previous / next / last,
   or `Home` / `Left` / `Right` / `End`) and shows / hides each kind of region.
   Hovering a region highlights it and shows its confidence.
-- **Right**: texts of the current page (click one to select its box), logs,
-  and progress with `Cancel`.
+- **Right**: texts of the current page (click one to select its box,
+  double-click it to edit its text), logs, and progress with `Cancel`.
 
 Detection, OCR and ordering run in the background (pages can be browsed meanwhile,
 `Cancel` stops after the current page). Each run is a single undo step
@@ -60,6 +60,12 @@ Detection, OCR and ordering run in the background (pages can be browsed meanwhil
 automatically: save with `Ctrl+S`.
 OCR reads the box of each text region (straightened first when it is
 rotated); moving, resizing or rotating a box clears its text (run OCR again).
+The text is normalized: one form per sign (half-width ASCII, `...` for
+ellipses, `~` for wave dashes, `ー` for dashes), no whitespace, and a run of
+one character cut to 3. A text read with low confidence (below
+`OCR_FLAG_CONF` in `config.py`, or cut short by the loop guard) is likely
+wrong: its row is red and its box filled until you edit or confirm it
+(double-click its row, then `OK`).
 
 ### Reading order
 
@@ -94,6 +100,7 @@ default: tick them below the page.
 | Rotate | drag the round handle above the selected box (`Shift`: 15° steps) |
 | Delete | `Delete` or *Delete text box* |
 | Reorder | drag a row of the text list |
+| Edit / confirm text | double-click a row of the text list |
 | Undo / redo | `Ctrl+Z` / `Ctrl+Y` |
 | Pan | middle button drag, or `Space` + drag |
 | Save | `Ctrl+S` (*Save \** in red means unsaved edits) |
@@ -101,7 +108,24 @@ default: tick them below the page.
 Running detection again on a page replaces all its regions, hand-made ones
 included (undo the run to get them back).
 
+### Exporting the texts
+
+*Export texts…* writes the texts of the whole chapter in reading order, for
+manual translation (unsaved edits included; texts not read yet or empty are
+left out):
+
+- `.txt`: each page's image file name, then one text per line, with a blank
+  line between pages.
+- `.csv`: two columns, `text` and an empty `translation`, with rows in the
+  same pattern as the `.txt` lines; opens in any spreadsheet program.
+
 ### Saved regions (JSON)
+
+`Save` (`Ctrl+S`) writes the chapter to `<folder name>.json` inside the
+chapter folder, next to the images. Opening the folder loads it too.
+*Open JSON…* (`Ctrl+Shift+O`) opens a saved chapter directly: its images are
+the ones of the folder it is in, matched by file name, and it is saved back
+to the same file. Moving or renaming the folder with its JSON keeps the work.
 
 Each page stores its `layout` (panels, bubbles and sfx, only used to order
 the texts) and its `texts`, in reading order (the list order is the order).
@@ -109,7 +133,9 @@ No link between regions is saved.
 
 - `layout`: `kind`, `conf` and the mask `polygon` of each region.
 - `texts`: `conf`, `polygon`, a `box` (`center`, `size`, `angle` in degrees,
-  clockwise), the OCR `text` (`null` until read) and a `source`.
+  clockwise), the OCR `text` (`null` until read), its `text_conf` (mean
+  token probability, 1.0 once edited or confirmed, `null` when not read) and
+  a `source`.
   - `"model"`: detected; `polygon` is the segmentation mask, and the box is
     fitted to it (rotated when the text is clearly tilted: 5° to 45°,
     elongated, tighter than a straight box).
@@ -128,6 +154,7 @@ komapress/
 ├── core/
 │   ├── box.py           rotated text box + its fit to a detected mask
 │   ├── chapter.py       Region / TextRegion / Page / Chapter + JSON save / load
+│   ├── export.py        chapter texts to .txt / .csv (manual translation)
 │   └── order.py         reading order of the texts (X-Y cut)
 ├── ai/                  model wrappers (arrays in, plain results out)
 │   ├── detector.py      YOLO11-seg
