@@ -2,16 +2,18 @@
 texts and logs on the right.
 
 [Layout]
-    left     Open chapter (folder) or Open JSON / scope (all pages or current page) + Detect, OCR, Order /
-             Save, Export texts (core/export.py), Edit (undo / redo, delete), page list, current page info
+    left     Open chapter (folder) or Open JSON / scope (all pages or current page) + Detect, OCR,
+             Order, Translate (one column) / Save / Export CSV, Import CSV (core/texts_csv.py) / Edit (undo / redo,
+             delete), page list, current page info
     middle   page canvas (`canvas.PageCanvas`), below it: first / previous
              page, kind checkboxes + fit page, next / last page
-    right    texts of the current page in reading order (click: select the
-             box; double-click: edit the text; drag: reorder), log console
+    right    texts of the current page in reading order, each with its
+             translation below it (click: select the box; double-click: edit
+             the text; drag: reorder), log console
              (records of the "komapress" logger), progress + Cancel (only
              while a step runs)
 
-[Steps: detection, OCR, order]
+[Steps: detection, OCR, order, translation]
 Run in a background thread (`worker.PageWorker`), one page at a time, so the
 window stays responsive: pages can be browsed meanwhile and Cancel stops
 before the next page (OCR: the next batch). Editing is disabled meanwhile.
@@ -31,6 +33,11 @@ Moving, resizing or rotating a box clears its OCR text and drops its mask.
 Editing a text (double-click its row; confirming it unchanged counts) marks
 it checked. A doubtful text (read below OCR_FLAG_CONF, not checked yet) has a
 red row and a filled box.
+
+[Translations]
+Filled by the Translate step or imported from a .csv file (Export CSV, edit
+it outside, Import CSV); an import is one undo step, like a run. A text that
+changes loses its translation (see core/chapter.py).
 """
 
 from __future__ import annotations
@@ -52,7 +59,7 @@ from PySide6.QtWidgets import (
 from komapress import config
 from komapress.core.box import Box
 from komapress.core.chapter import Chapter, Page, Region, TextRegion
-from komapress.core.export import EXPORT_FORMATS, export_texts
+from komapress.core.texts_csv import export_csv, import_csv
 from komapress.gui.canvas import KINDS, PageCanvas, to_pixmap
 from komapress.gui.edits import (
     AddText, Change, ChangeRegion, DeleteText, EditCommand, EditText, MoveText, StepRun,
@@ -61,6 +68,7 @@ from komapress.gui.worker import Job, PageWorker
 from komapress.pipeline.detection import detect_pages, load_detector
 from komapress.pipeline.ocr import load_ocr, ocr_pages
 from komapress.pipeline.order import order_pages
+from komapress.pipeline.translate import load_translator, translate_pages
 
 log = logging.getLogger("komapress")
 
@@ -84,6 +92,7 @@ EDIT_HINT = ("Drag: new text box. Click a text box: select it, drag it to move i
              "Pan: middle button or Space + drag.")
 SAVE_DIRTY_STYLE = "QPushButton { font-weight: bold; color: #c62828; }"
 NO_TEXT_COLOR = QColor(150, 150, 150)  # text list: box not read yet
+TRANSLATION_INDENT = "      "            # text list: translation line below the text
 DOUBT_COLOR = QColor(255, 210, 210)    # text list: background of a doubtful text
 
 
@@ -193,21 +202,25 @@ class MainWindow(QMainWindow):
         self.order_button.setToolTip("Sort the texts in reading order from the panels and bubbles "
                                      "(replaces the previous order, manual moves included)")
         self.order_button.clicked.connect(self.start_order)
-        step_row = QHBoxLayout()
-        step_row.addWidget(self.detect_button)
-        step_row.addWidget(self.ocr_button)
-        step_row.addWidget(self.order_button)
+        self.translate_button = QPushButton("Translate")
+        self.translate_button.setToolTip("Translate the read Japanese texts to English "
+                                         "(replaces their previous translation)")
+        self.translate_button.clicked.connect(self.start_translation)
 
         self.save_button = QPushButton("Save")
         self.save_button.setToolTip("Write the chapter's JSON, in its folder (Ctrl+S)")
         self.save_button.clicked.connect(self.save_chapter)
-        self.export_button = QPushButton("Export texts…")
-        self.export_button.setToolTip("Write the texts in reading order to a .txt or .csv file "
-                                      "(for manual translation; unsaved edits included)")
-        self.export_button.clicked.connect(self.export_chapter_texts)
-        save_row = QHBoxLayout()
-        save_row.addWidget(self.save_button)
-        save_row.addWidget(self.export_button)
+        self.export_button = QPushButton("Export CSV…")
+        self.export_button.setToolTip("Write the texts in reading order and their translations to a "
+                                      ".csv file, to translate outside the app (unsaved edits included)")
+        self.export_button.clicked.connect(self.export_chapter_csv)
+        self.import_button = QPushButton("Import CSV…")
+        self.import_button.setToolTip("Read the translations of an exported .csv file "
+                                      "(replaces the previous translations of its pages)")
+        self.import_button.clicked.connect(self.import_chapter_csv)
+        csv_row = QHBoxLayout()
+        csv_row.addWidget(self.export_button)
+        csv_row.addWidget(self.import_button)
 
         # Edit (text boxes): undo / redo, delete
         self.undo_button = QPushButton("Undo")
@@ -240,9 +253,11 @@ class MainWindow(QMainWindow):
         layout.addLayout(open_row)
         layout.addSpacing(8)
         layout.addWidget(self.scope_box)
-        layout.addLayout(step_row)
+        for button in (self.detect_button, self.ocr_button, self.order_button, self.translate_button):
+            layout.addWidget(button)  # one column, in pipeline order
         layout.addSpacing(8)
-        layout.addLayout(save_row)
+        layout.addWidget(self.save_button)
+        layout.addLayout(csv_row)
         layout.addSpacing(12)
         layout.addWidget(QLabel("Edit text boxes"))
         layout.addLayout(undo_row)
@@ -260,8 +275,8 @@ class MainWindow(QMainWindow):
         self.text_list.currentRowChanged.connect(self.on_text_row_chosen)
         self.text_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         self.text_list.itemDoubleClicked.connect(self.on_text_row_edit)
-        self.text_list.setToolTip("Reading order: drag a row to move the text, "
-                                  "double-click it to edit (or confirm) the text")
+        self.text_list.setToolTip("Reading order, translation below each text: drag a row to "
+                                  "move the text, double-click it to edit (or confirm) the text")
         self.text_list.model().rowsMoved.connect(self.on_text_rows_moved)
         texts = QWidget()
         texts_layout = QVBoxLayout(texts)
@@ -430,23 +445,47 @@ class MainWindow(QMainWindow):
         log.info("Saved %s", path)
         return True
 
-    def export_chapter_texts(self) -> None:
+    def export_chapter_csv(self) -> None:
         if self.chapter is None or self.busy:
             return
-        start = str(self.chapter.folder / f"{self.chapter.name}.txt")
-        path, chosen = QFileDialog.getSaveFileName(self, "Export texts", start,
-                                                   "Text (*.txt);;CSV spreadsheet (*.csv)")
+        start = str(self.chapter.folder / f"{self.chapter.name}.csv")
+        path, _ = QFileDialog.getSaveFileName(self, "Export CSV", start, "CSV spreadsheet (*.csv)")
         if not path:
             return
         path = Path(path)
-        if path.suffix.lower() not in EXPORT_FORMATS:  # no extension typed: the chosen filter's
-            path = path.with_name(path.name + (".csv" if "csv" in chosen else ".txt"))
+        if path.suffix.lower() != ".csv":  # no extension typed
+            path = path.with_name(path.name + ".csv")
         try:
-            export_texts(self.chapter, path)
+            export_csv(self.chapter, path)
         except OSError as exc:
             log.error("Could not export %s: %s", path, exc)
             return
         log.info("Exported the texts to %s", path)
+
+    def import_chapter_csv(self) -> None:
+        if self.chapter is None or self.busy:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Import CSV", str(self.chapter.folder),
+                                              "CSV spreadsheet (*.csv)")
+        if not path:
+            return
+        try:
+            rows = import_csv(self.chapter, path)
+        except (OSError, ValueError) as exc:
+            log.error("Could not import %s: %s", path, exc)
+            return
+        changes: list[Change] = [(page, t, "translation", t.translation, translation)
+                                 for page, t, translation in rows if translation != t.translation]
+        if not changes:
+            log.info("Imported %s: no translation changed", path)
+            return
+        for _page, t, _attr, _old, new in changes:
+            t.translation = new
+        n_pages = len({page for page, *_ in changes})
+        self.undo_stack.push(StepRun(self.pages_changed, f"import translations ({n_pages} page(s))", changes))
+        self.pages_changed([page for page, *_ in changes])
+        log.info("Imported %s: %d translation(s) changed on %d page(s), not saved yet", path,
+                 len(changes), n_pages)
 
     def maybe_save(self) -> bool:
         """Offer to save unsaved edits. False if the user cancels."""
@@ -575,13 +614,15 @@ class MainWindow(QMainWindow):
 
     def update_text_list(self, page: Page | None) -> None:
         """One row per text box of the page: "n. text", grayed when not read,
-        red when doubtful."""
+        red when doubtful, its translation (if any) on a second line."""
         self.text_rows = list(page.texts) if page else []
         self.text_list.blockSignals(True)
         self.text_list.clear()
         for n, e in enumerate(self.text_rows, start=1):
             item = QListWidgetItem(f"{n}. {e.text}" if e.text else
                                    f"{n}. (empty)" if e.text == "" else f"{n}. (not read)")
+            if e.translation:
+                item.setText(f"{item.text()}\n{TRANSLATION_INDENT}{e.translation}")
             if not e.text:
                 item.setForeground(NO_TEXT_COLOR)
             if e.doubtful:
@@ -629,7 +670,7 @@ class MainWindow(QMainWindow):
         if not self.busy:
             self.undo_stack.redo()
 
-    # Steps (detection, OCR) ----------------------------------------------------
+    # Steps (detection, OCR, order, translation) ----------------------------------------------------
 
     @property
     def busy(self) -> bool:
@@ -643,9 +684,11 @@ class MainWindow(QMainWindow):
         self.detect_button.setEnabled(has_pages and idle)
         self.ocr_button.setEnabled(has_pages and idle)
         self.order_button.setEnabled(has_pages and idle)
+        self.translate_button.setEnabled(has_pages and idle)
         self.scope_box.setEnabled(has_pages and idle)
         self.save_button.setEnabled(self.chapter is not None and idle)
         self.export_button.setEnabled(self.chapter is not None and idle)
+        self.import_button.setEnabled(self.chapter is not None and idle)
         self.undo_button.setEnabled(idle and self.undo_stack.canUndo())
         self.redo_button.setEnabled(idle and self.undo_stack.canRedo())
         self.delete_button.setEnabled(idle and self.view.selected is not None)
@@ -674,15 +717,20 @@ class MainWindow(QMainWindow):
         self._start_step("detection", load_detector, detect_pages, snapshot)
 
     def start_ocr(self) -> None:
-        # An OCR run replaces the text (and its confidence) of each text box
+        # An OCR run replaces the text (its confidence, its translation) of each text box
         snapshot = lambda pages: [(p, e, attr, getattr(e, attr)) for p in pages for e in p.texts
-                                  for attr in ("text", "text_conf")]
+                                  for attr in ("text", "text_conf", "translation")]
         self._start_step("OCR", load_ocr, ocr_pages, snapshot)
 
     def start_order(self) -> None:
         # An order run replaces the text list of each page
         snapshot = lambda pages: [(p, p, "texts", p.texts) for p in pages]
         self._start_step("order", None, order_pages, snapshot)
+
+    def start_translation(self) -> None:
+        # A translation run replaces the translation of each text
+        snapshot = lambda pages: [(p, e, "translation", e.translation) for p in pages for e in p.texts]
+        self._start_step("translation", load_translator, translate_pages, snapshot)
 
     def _start_step(
         self,
@@ -709,7 +757,7 @@ class MainWindow(QMainWindow):
         self.worker.page_done.connect(self.on_page_done)
         self.worker.finished.connect(self.on_step_finished)
         self.update_buttons()
-        log.info("%s: %d page(s)...", name[0].upper() + name[1:], len(targets))  # "OCR", "Detection", "Order"
+        log.info("%s: %d page(s)...", name[0].upper() + name[1:], len(targets))  # "OCR", "Detection", "Order", "Translation"
         self.worker.start()
 
     def on_page_done(self, index: int) -> None:

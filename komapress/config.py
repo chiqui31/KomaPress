@@ -7,6 +7,7 @@ MODELS_DIR = ROOT_DIR / "models"
 
 YOLO_SEG_PATH = MODELS_DIR / "yolo11s-seg.onnx"
 OCR_DIR = MODELS_DIR / "manga-ocr-onnx"   # encoder_model.onnx, decoder_model.onnx, vocab.txt
+SUGOI_DIR = MODELS_DIR / "sugoi-v4-ja-en-ctranslate2"   # CTranslate2 model + SentencePiece models
 
 # Detection
 CONF_THRESHOLD = 0.45

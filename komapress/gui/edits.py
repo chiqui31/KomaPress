@@ -6,7 +6,8 @@ the given region. `StepRun` records a whole detection / OCR / order run.
 
 Only texts are edited: a new one is read last, a deleted one comes back at
 its place in the reading order, `MoveText` changes its place, `EditText` its
-text (typed or confirmed: checked by the user).
+text (typed or confirmed: checked by the user). A changed text loses its
+translation.
 """
 
 from __future__ import annotations
@@ -79,16 +80,16 @@ class MoveText(EditCommand):
 
 class ChangeRegion(EditCommand):
     """New box for a text region: it becomes a "user" region (its mask is
-    dropped: polygon = box corners, confidence 1.0) and loses its OCR text,
-    which no longer matches the box (undo brings all of them back)."""
-    FIELDS = ("box", "polygon", "conf", "source", "text", "text_conf")
+    dropped: polygon = box corners, confidence 1.0) and loses its OCR text and
+    translation, which no longer match the box (undo brings all of them back)."""
+    FIELDS = ("box", "polygon", "conf", "source", "text", "text_conf", "translation")
 
     def __init__(self, on_done: OnDone, page: Page, region: TextRegion, text: str, box: Box) -> None:
         super().__init__(on_done, page, text)
         self.region = region
         self.old = {f: getattr(region, f) for f in self.FIELDS}
         self.new = {"box": box, "polygon": box.corners(), "conf": 1.0, "source": "user", "text": None,
-                    "text_conf": None}
+                    "text_conf": None, "translation": None}
 
     def _apply(self, values: dict) -> None:
         for name, value in values.items():
@@ -104,16 +105,17 @@ class ChangeRegion(EditCommand):
 
 class EditText(EditCommand):
     """New text for a text region, typed or confirmed by the user: its text
-    confidence becomes 1.0 (checked)."""
+    confidence becomes 1.0 (checked). A confirmed text keeps its translation,
+    a changed one loses it."""
 
     def __init__(self, on_done: OnDone, page: Page, region: TextRegion, text: str) -> None:
         super().__init__(on_done, page, "edit text")
         self.region = region
-        self.old = (region.text, region.text_conf)
-        self.new = (text, 1.0)
+        self.old = (region.text, region.text_conf, region.translation)
+        self.new = (text, 1.0, region.translation if text == region.text else None)
 
-    def _apply(self, values: tuple[str | None, float | None]) -> None:
-        self.region.text, self.region.text_conf = values
+    def _apply(self, values: tuple[str | None, float | None, str | None]) -> None:
+        self.region.text, self.region.text_conf, self.region.translation = values
         self.on_done(self.page, self.region)
 
     def redo(self) -> None:
@@ -128,14 +130,15 @@ class EditText(EditCommand):
 # ------------------------------------------------------------------------------
 
 # (page, object, attribute, old value, new value): `page.layout` and
-# `page.texts` for a detection run, `region.text` and `region.text_conf` for
-# an OCR run,
-# `page.texts` for an order run
+# `page.texts` for a detection run, `region.text`, `region.text_conf` and
+# `region.translation` for an OCR run, `page.texts` for an order run,
+# `region.translation` for a translation run or a translation import
 Change = tuple[Page, object, str, Any, Any]
 
 
 class StepRun(QUndoCommand):
-    """A detection or OCR run over several pages, undone / redone as a whole.
+    """A run over several pages (or a translation import), undone / redone
+    as a whole.
 
     The run already changed the pages (in the background thread): the first
     redo, called by `QUndoStack.push`, only records it. Later redo / undo set

@@ -1,8 +1,9 @@
-"""Background thread running one pipeline step (detection, OCR, order) over
-pages.
+"""Background thread running one pipeline step (detection, OCR, order,
+translation) over pages.
 
 The step is a function `job(model, pages, on_page_done, should_stop)` from
-`komapress.pipeline` (`detect_pages`, `ocr_pages`, `order_pages`). The model is obtained in
+`komapress.pipeline` (`detect_pages`, `ocr_pages`, `order_pages`,
+`translate_pages`). The model is obtained in
 the thread with `load_model`, so loading it the first time does not freeze
 the window either.
 """

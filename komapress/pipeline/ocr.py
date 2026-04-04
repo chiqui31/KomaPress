@@ -6,7 +6,7 @@ side, cut out upright (`warpAffine`: a rotated box is straightened, pixels
 outside the page repeat the border) from the page decoded at true resolution
 in grayscale. The model then stretches the crop to its input square. A box
 too small to be read (MIN_CROP_LONG / MIN_CROP_SHORT) gets an empty text and
-no confidence.
+no confidence. A text read differently loses its translation.
 
 [Batching]
 Crops of several pages share a batch (OCR_BATCH_SIZE boxes per model call), so
@@ -97,6 +97,8 @@ def ocr_pages(
     def finish(job: _PageJob) -> None:
         nonlocal n_finished
         for e, (text, conf) in job.texts.items():
+            if text != e.text:
+                e.translation = None  # it translated the previous text
             e.text, e.text_conf = text, conf  # all at once, at the end
         n_finished += 1
         log.info("[%d/%d] %s: %d text box(es)", job.index + 1, len(pages), job.page.filename,

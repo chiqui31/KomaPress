@@ -7,12 +7,13 @@ Coordinates are pixels of the original image file.
 [Regions]
     Region       panel, bubble or sfx: a mask polygon, nothing else
     TextRegion   text: its mask polygon + a `Box` (rotated rectangle, see
-                 core/box.py) that the user edits and OCR reads, + the text
-                 and its confidence
+                 core/box.py) that the user edits and OCR reads, + the text,
+                 its confidence and its English translation
 A text box drawn or edited by the user has no mask any more: its polygon is
 the 4 corners of its box, and its confidence 1.0. Likewise a text typed or
 confirmed by the user has the text confidence 1.0; a text read below
-OCR_FLAG_CONF is doubtful until then.
+OCR_FLAG_CONF is doubtful until then. A translation belongs to its text: it
+is cleared whenever the text changes.
 
 [Page]
     layout   panels, bubbles and sfx: shapes only, to help ordering
@@ -81,6 +82,7 @@ class TextRegion(Region):
     source: str = "model"    # "model" (detected) or "user" (drawn / edited)
     text: str | None = None  # OCR result (None: not read yet)
     text_conf: float | None = None  # OCR confidence (1.0: checked by the user)
+    translation: str | None = None  # English (None: not translated yet)
 
     @classmethod
     def drawn(cls, box: Box) -> TextRegion:
@@ -101,14 +103,16 @@ class TextRegion(Region):
             "box": self.box.to_dict(),
             "text": self.text,
             "text_conf": None if self.text_conf is None else round(self.text_conf, 4),
+            "translation": self.translation,
         }
 
     @staticmethod
     def from_dict(data: dict) -> TextRegion:
-        """`text_conf` is absent from files saved before it existed."""
+        """`text_conf` and `translation` are absent from files saved before
+        they existed."""
         return TextRegion("text", data["conf"], np.asarray(data["polygon"], np.float32),
                           Box.from_dict(data["box"]), data["source"], data["text"],
-                          data.get("text_conf"))
+                          data.get("text_conf"), data.get("translation"))
 
 
 class Page:

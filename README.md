@@ -1,11 +1,14 @@
 # KomaPress
 
-Local, CPU-first manga text detection and OCR with ONNX Runtime.
+Local, CPU-first manga text detection, OCR and translation, Japanese to
+English only.
 
 Current scope: detect **panels, speech bubbles, text boxes and sfx** on every
 page of a chapter (YOLO11 segmentation), correct the text boxes by hand, read
-them with **MangaOCR**, sort them in reading order, and save everything as
-JSON.
+them with **MangaOCR**, sort them in reading order, translate them with
+**Sugoi v4** (a first draft) or import your own translations, and save
+everything as JSON. Texts in other languages are not supported: OCR and
+translation of them give garbage.
 
 ## Setup
 
@@ -28,15 +31,21 @@ Models are not in the repository. Put them here (or change their paths in
 ```
 models/
 ├── yolo11s-seg.onnx          detection
-└── manga-ocr-onnx/           OCR (MangaOCR, ONNX export)
-    ├── encoder_model.onnx
-    ├── decoder_model.onnx
-    └── vocab.txt
+├── manga-ocr-onnx/           OCR (MangaOCR, ONNX export)
+│   ├── encoder_model.onnx
+│   ├── decoder_model.onnx
+│   └── vocab.txt
+└── sugoi-v4-ja-en-ctranslate2/   translation (Sugoi v4, CTranslate2)
+    ├── model.bin, config.json
+    ├── source_vocabulary.json, target_vocabulary.json
+    └── spm.ja.nopretok.model, spm.en.nopretok.model
 ```
 
 - Detection: YOLOv11 segmentation model from
   [huggingface.co/chiqui7/yolo11-manga-seg](https://huggingface.co/chiqui7/yolo11-manga-seg)
 - OCR: MangaOCR files from [https://huggingface.co/mayocream/manga-ocr-onnx](https://huggingface.co/mayocream/manga-ocr-onnx)
+- Translation: Sugoi v4 files from [https://huggingface.co/entai2965/sugoi-v4-ja-en-ctranslate2](https://huggingface.co/entai2965/sugoi-v4-ja-en-ctranslate2)
+  (all files side by side in one folder)
 
 ## Usage
 
@@ -45,16 +54,17 @@ python main.py
 ```
 
 - **Left**: open a chapter (its folder of images, or its saved JSON), run
-  detection, OCR or ordering on all pages or the current page, save, export
-  the texts, edit tools, page list.
+  detection, OCR, ordering or translation on all pages or the current page,
+  save, export / import the texts as `.csv`, edit tools, page list.
 - **Middle**: the page with its regions. Mouse wheel zooms, `F` fits the
   page. The bar below the page changes page (first / previous / next / last,
   or `Home` / `Left` / `Right` / `End`) and shows / hides each kind of region.
   Hovering a region highlights it and shows its confidence.
-- **Right**: texts of the current page (click one to select its box,
-  double-click it to edit its text), logs, and progress with `Cancel`.
+- **Right**: texts of the current page, each with its translation below it
+  (click one to select its box, double-click it to edit its text), logs, and
+  progress with `Cancel`.
 
-Detection, OCR and ordering run in the background (pages can be browsed meanwhile,
+Detection, OCR, ordering and translation run in the background (pages can be browsed meanwhile,
 `Cancel` stops after the current page). Each run is a single undo step
 (`Ctrl+Z` restores the pages as they were before it) and is not saved
 automatically: save with `Ctrl+S`.
@@ -108,16 +118,30 @@ default: tick them below the page.
 Running detection again on a page replaces all its regions, hand-made ones
 included (undo the run to get them back).
 
-### Exporting the texts
+### Translation
 
-*Export texts…* writes the texts of the whole chapter in reading order, for
-manual translation (unsaved edits included; texts not read yet or empty are
-left out):
+*Translate* gives each text read and holding Japanese an English translation
+with Sugoi v4, replacing its previous one. Each text is translated on its
+own, without the rest of the page: take it as a first draft. A text that
+changes (OCR, edit, box moved) loses its translation; confirming a text
+unchanged keeps it.
 
-- `.txt`: each page's image file name, then one text per line, with a blank
-  line between pages.
-- `.csv`: two columns, `text` and an empty `translation`, with rows in the
-  same pattern as the `.txt` lines; opens in any spreadsheet program.
+To translate outside the app, *Export CSV…* writes the texts of the whole
+chapter in reading order with their current translations (unsaved edits
+included; texts not read yet or empty are left out). It opens in any
+spreadsheet program:
+
+- two columns, `text` and `translation`, after a header row;
+- per page: a row with the image file name, then one row per text, and a
+  blank row between pages.
+
+Fill in the `translation` column, keep the rest as it is, save it as CSV
+(UTF-8; commas, semicolons or tabs) and load it with *Import CSV…*. Its pages
+are matched by file name and their rows to the texts by position. A page
+whose file name is not in the chapter, or whose number of text rows differs
+from its number of texts, is skipped with a warning; a row whose text was
+edited since the export is imported with a warning. An empty translation
+leaves the text untranslated. The import is a single undo step.
 
 ### Saved regions (JSON)
 
@@ -134,8 +158,8 @@ No link between regions is saved.
 - `layout`: `kind`, `conf` and the mask `polygon` of each region.
 - `texts`: `conf`, `polygon`, a `box` (`center`, `size`, `angle` in degrees,
   clockwise), the OCR `text` (`null` until read), its `text_conf` (mean
-  token probability, 1.0 once edited or confirmed, `null` when not read) and
-  a `source`.
+  token probability, 1.0 once edited or confirmed, `null` when not read), its
+  `translation` (`null` until translated) and a `source`.
   - `"model"`: detected; `polygon` is the segmentation mask, and the box is
     fitted to it (rotated when the text is clearly tilted: 5° to 45°,
     elongated, tighter than a straight box).
@@ -154,15 +178,17 @@ komapress/
 ├── core/
 │   ├── box.py           rotated text box + its fit to a detected mask
 │   ├── chapter.py       Region / TextRegion / Page / Chapter + JSON save / load
-│   ├── export.py        chapter texts to .txt / .csv (manual translation)
+│   ├── texts_csv.py     chapter texts to / translations from .csv
 │   └── order.py         reading order of the texts (X-Y cut)
 ├── ai/                  model wrappers (arrays in, plain results out)
 │   ├── detector.py      YOLO11-seg
-│   └── ocr.py           MangaOCR
+│   ├── ocr.py           MangaOCR
+│   └── translator.py    Sugoi v4 (JA -> EN)
 ├── pipeline/            steps over pages (run in the background by the GUI)
 │   ├── detection.py
 │   ├── ocr.py           crops + batches across pages
-│   └── order.py
+│   ├── order.py
+│   └── translate.py     Japanese texts only, one model call per page
 └── gui/                 PySide6
     ├── window.py        main window and panels
     ├── canvas.py        page canvas: zoom, pan, overlays, hover, box editing
