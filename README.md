@@ -6,8 +6,8 @@ English only.
 Current scope: detect **panels, speech bubbles, text boxes and sfx** on every
 page of a chapter (YOLO11 segmentation), correct the text boxes by hand, read
 them with **MangaOCR**, sort them in reading order, translate them with
-**Sugoi v4** (a first draft) or import your own translations, and save
-everything as JSON. Texts in other languages are not supported: OCR and
+**Sugoi v4** (a first draft) or import your own translations, remove them
+from the page images, and save everything as JSON. Texts in other languages are not supported: OCR and
 translation of them give garbage.
 
 ## Setup
@@ -54,17 +54,17 @@ python main.py
 ```
 
 - **Left**: open a chapter (its folder of images, or its saved JSON), run
-  detection, OCR, ordering or translation on all pages or the current page,
+  detection, OCR, ordering, translation or cleaning on all pages or the current page,
   save, export / import the texts as `.csv`, edit tools, page list.
 - **Middle**: the page with its regions. Mouse wheel zooms, `F` fits the
   page. The bar below the page changes page (first / previous / next / last,
-  or `Home` / `Left` / `Right` / `End`) and shows / hides each kind of region.
-  Hovering a region highlights it and shows its confidence.
+  or `Home` / `Left` / `Right` / `End`), shows / hides each kind of region and
+  switches to the cleaned page (`cleaned`). Hovering a region highlights it and shows its confidence.
 - **Right**: texts of the current page, each with its translation below it
   (click one to select its box, double-click it to edit its text), logs, and
   progress with `Cancel`.
 
-Detection, OCR, ordering and translation run in the background (pages can be browsed meanwhile,
+Detection, OCR, ordering, translation and cleaning run in the background (pages can be browsed meanwhile,
 `Cancel` stops after the current page). Each run is a single undo step
 (`Ctrl+Z` restores the pages as they were before it) and is not saved
 automatically: save with `Ctrl+S`.
@@ -110,7 +110,8 @@ default: tick them below the page.
 | Rotate | drag the round handle above the selected box (`Shift`: 15° steps) |
 | Delete | `Delete` or *Delete text box* |
 | Reorder | drag a row of the text list |
-| Edit / confirm text | double-click a row of the text list |
+| Edit / confirm text | double-click a text in the text list |
+| Edit translation | double-click a translation (the line below its text) |
 | Undo / redo | `Ctrl+Z` / `Ctrl+Y` |
 | Pan | middle button drag, or `Space` + drag |
 | Save | `Ctrl+S` (*Save \** in red means unsaved edits) |
@@ -124,7 +125,8 @@ included (undo the run to get them back).
 with Sugoi v4, replacing its previous one. Each text is translated on its
 own, without the rest of the page: take it as a first draft. A text that
 changes (OCR, edit, box moved) loses its translation; confirming a text
-unchanged keeps it.
+unchanged keeps it. Double-click a translation in the text list to edit it
+(emptied: no translation).
 
 To translate outside the app, *Export CSV…* writes the texts of the whole
 chapter in reading order with their current translations (unsaved edits
@@ -143,6 +145,26 @@ from its number of texts, is skipped with a warning; a row whose text was
 edited since the export is imported with a warning. An empty translation
 leaves the text untranslated. The import is a single undo step.
 
+### Cleaning
+
+*Clean* removes the texts from the page images (texts read or not), one text
+at a time:
+
+- the background is sampled in a ring around the text polygon (inside a
+  bubble: never on the bubble outline) and fitted with a smooth surface, so
+  gradients are followed;
+- on a uniform background (most bubbles, white or black, and caption boxes)
+  the text area is filled with that surface;
+- otherwise (screentone, patterns, art) the text pixels are inpainted with
+  OpenCV Telea: expect smudges there, mainly under outlined text.
+
+Tick `cleaned` below the page to see the result. Only the replaced pixels are
+kept, as a transparent image of the page size (a patch) to lay over the
+original page. Patches are saved with the chapter as
+`cleaned/<image file name>.png` in its folder (`01.jpg` gives `01.jpg.png`)
+and loaded back when it is opened. A patch is not updated when the texts of
+its page change: run *Clean* again.
+
 ### Saved regions (JSON)
 
 `Save` (`Ctrl+S`) writes the chapter to `<folder name>.json` inside the
@@ -153,7 +175,9 @@ to the same file. Moving or renaming the folder with its JSON keeps the work.
 
 Each page stores its `layout` (panels, bubbles and sfx, only used to order
 the texts) and its `texts`, in reading order (the list order is the order).
-No link between regions is saved.
+No link between regions is saved. `cleaned` is the path of the page's patch
+(see *Cleaning*), relative to the chapter folder, or `null` if the page is not
+cleaned.
 
 - `layout`: `kind`, `conf` and the mask `polygon` of each region.
 - `texts`: `conf`, `polygon`, a `box` (`center`, `size`, `angle` in degrees,
@@ -177,6 +201,7 @@ komapress/
 ├── config.py            paths and model options
 ├── core/
 │   ├── box.py           rotated text box + its fit to a detected mask
+│   ├── clean.py         text removal: surface fill or Telea
 │   ├── chapter.py       Region / TextRegion / Page / Chapter + JSON save / load
 │   ├── texts_csv.py     chapter texts to / translations from .csv
 │   └── order.py         reading order of the texts (X-Y cut)
@@ -185,6 +210,7 @@ komapress/
 │   ├── ocr.py           MangaOCR
 │   └── translator.py    Sugoi v4 (JA -> EN)
 ├── pipeline/            steps over pages (run in the background by the GUI)
+│   ├── clean.py
 │   ├── detection.py
 │   ├── ocr.py           crops + batches across pages
 │   ├── order.py

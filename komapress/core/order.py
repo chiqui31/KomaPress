@@ -124,6 +124,14 @@ def tree(page: Page) -> list[_Node]:
     return panels + free
 
 
+def text_bubbles(page: Page) -> dict[TextRegion, Region | None]:
+    """The bubble holding each text of `page` (see [Containers]), None when
+    it is in none."""
+    bubbles = [_Node(r, r.polygon) for r in page.layout if r.kind == "bubble"]
+    found = {t: _best_container(_Node(t, t.polygon), bubbles) for t in page.texts}
+    return {t: n.region if n is not None else None for t, n in found.items()}
+
+
 def _texts(node: _Node) -> list[TextRegion]:
     """Texts of `node` and its content, in reading order."""
     texts = [node.region] if isinstance(node.region, TextRegion) else []

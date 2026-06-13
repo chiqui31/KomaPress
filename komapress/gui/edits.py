@@ -7,7 +7,7 @@ the given region. `StepRun` records a whole detection / OCR / order run.
 Only texts are edited: a new one is read last, a deleted one comes back at
 its place in the reading order, `MoveText` changes its place, `EditText` its
 text (typed or confirmed: checked by the user). A changed text loses its
-translation.
+translation. `EditTranslation` sets the translation (typed by the user).
 """
 
 from __future__ import annotations
@@ -125,14 +125,34 @@ class EditText(EditCommand):
         self._apply(self.old)
 
 
+class EditTranslation(EditCommand):
+    """New translation for a text region, typed by the user (None: none)."""
+
+    def __init__(self, on_done: OnDone, page: Page, region: TextRegion, translation: str | None) -> None:
+        super().__init__(on_done, page, "edit translation")
+        self.region = region
+        self.old, self.new = region.translation, translation
+
+    def _apply(self, value: str | None) -> None:
+        self.region.translation = value
+        self.on_done(self.page, self.region)
+
+    def redo(self) -> None:
+        self._apply(self.new)
+
+    def undo(self) -> None:
+        self._apply(self.old)
+
+
 # ------------------------------------------------------------------------------
-# Pipeline runs (detection, OCR, order)
+# Pipeline runs (detection, OCR, order, translation, cleaning)
 # ------------------------------------------------------------------------------
 
 # (page, object, attribute, old value, new value): `page.layout` and
 # `page.texts` for a detection run, `region.text`, `region.text_conf` and
 # `region.translation` for an OCR run, `page.texts` for an order run,
-# `region.translation` for a translation run or a translation import
+# `region.translation` for a translation run or a translation import,
+# `page.cleaned` for a cleaning run
 Change = tuple[Page, object, str, Any, Any]
 
 

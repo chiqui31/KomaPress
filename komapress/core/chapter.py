@@ -31,6 +31,18 @@ by file name; the images are never copied into it. On load:
     image size changed      warning when the image is first loaded (likely
                             replaced by another one with the same name); the
                             saved regions are kept as they are
+
+[Cleaned pages]
+A page cleaned of its texts (Clean step, core/clean.py) is kept as a patch:
+the PNG bytes (`Page.cleaned`) of a transparent image of the page size holding
+only the replaced pixels, laid over the original to show the cleaned page. It
+is saved with the chapter as `cleaned/<image file name>.png` in its folder
+(CLEANED_DIR; `01.jpg` -> `01.jpg.png`, so `01.jpg` and `01.png` don't share
+one), and the JSON gives its path, relative to the folder, as the `cleaned` of
+the page (null: not cleaned). Only patches changed since the last save are
+written, and the file of a page no longer cleaned is removed. Loading the JSON
+loads them back (missing file: warning, page not cleaned). A patch is not
+updated when the texts of its page change: clean it again.
 """
 
 from __future__ import annotations
@@ -49,6 +61,7 @@ from komapress.core.box import Box
 
 log = logging.getLogger("komapress")
 
+CLEANED_DIR = "cleaned"  # see [Cleaned pages]
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 
 
@@ -122,10 +135,29 @@ class Page:
         self.height = 0
         self.layout: list[Region] = []     # see [Page]
         self.texts: list[TextRegion] = []  # reading order
+        self.cleaned: bytes | None = None  # PNG patch removing the texts, see [Cleaned pages]
 
     @property
     def filename(self) -> str:
         return self.path.name
+
+    @property
+    def cleaned_path(self) -> Path:
+        """Where the patch is saved."""
+        return self.path.parent / CLEANED_DIR / f"{self.filename}.png"
+
+    def load_cleaned(self, image: np.ndarray) -> np.ndarray | None:
+        """Pixels of the cleaned page (RGB): the patch over `image` (the page,
+        RGB). None if not cleaned, or if the patch does not fit the page."""
+        if self.cleaned is None:
+            return None
+        data = np.frombuffer(self.cleaned, np.uint8)
+        patch = cv2.imdecode(data, cv2.IMREAD_UNCHANGED) if data.size else None
+        if patch is None or patch.shape != (*image.shape[:2], 4):
+            log.warning("%s: its cleaned patch is unreadable or of another size: clean the page again",
+                        self.filename)
+            return None
+        return apply_patch(image, cv2.cvtColor(patch, cv2.COLOR_BGRA2RGBA))
 
     @property
     def regions(self) -> list[Region]:
@@ -152,6 +184,14 @@ class Page:
         return image if gray else cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
 
+def apply_patch(image: np.ndarray, patch: np.ndarray) -> np.ndarray:
+    """Copy of `image` (RGB) with the opaque pixels of `patch` (RGBA, same size)."""
+    out = image.copy()
+    opaque = patch[..., 3] > 0
+    out[opaque] = patch[opaque, :3]
+    return out
+
+
 class Chapter:
     """An ordered collection of pages from a folder of images.
     (Only paths to images are stored, not the decoded images themselves)."""
@@ -163,6 +203,25 @@ class Chapter:
         files = [p for p in self.folder.iterdir() if p.suffix.lower() in IMAGE_EXTENSIONS]
         self.pages = [Page(p) for p in sorted(files, key=_natural_sort_key)]
         self.json_path = self.folder / f"{self.name}.json"  # see [JSON]
+        self.saved_cleaned: dict[Page, bytes | None] = {}  # patches as in their `cleaned_path`
+
+    def save(self) -> None:
+        """Write the patches, then the JSON pointing to them."""
+        self._save_cleaned()
+        self._save_json()
+
+    def _save_cleaned(self) -> None:
+        """Write the patches changed since the last save (see [Cleaned pages])."""
+        for page in self.pages:
+            if page.cleaned is self.saved_cleaned.get(page) and (
+                    page.cleaned is None or page.cleaned_path.is_file()):
+                continue
+            if page.cleaned is None:
+                page.cleaned_path.unlink(missing_ok=True)
+            else:
+                page.cleaned_path.parent.mkdir(exist_ok=True)
+                page.cleaned_path.write_bytes(page.cleaned)
+            self.saved_cleaned[page] = page.cleaned
 
     @property
     def name(self) -> str:
@@ -172,13 +231,15 @@ class Chapter:
     # JSON
     # --------------------------------------------------------------------------
 
-    def save_json(self) -> None:
+    def _save_json(self) -> None:
         data = {
             "pages": [
                 {
                     "file": page.filename,
                     "width": page.width,
                     "height": page.height,
+                    "cleaned": None if page.cleaned is None
+                    else page.cleaned_path.relative_to(self.folder).as_posix(),
                     "layout": [r.to_dict() for r in page.layout],
                     "texts": [t.to_dict() for t in page.texts],
                 }
@@ -190,13 +251,13 @@ class Chapter:
     @classmethod
     def load_json(cls, path: str | Path) -> Chapter:
         """The chapter of a saved JSON: the images of its folder, with the saved
-        regions; it is saved back to the same file."""
+        regions and cleaned patches; it is saved back to the same file."""
         path = Path(path).resolve()
         data = json.loads(path.read_text(encoding="utf-8"))
         chapter = cls(path.parent)
         chapter.json_path = path
         by_name = {p.filename: p for p in chapter.pages}
-        missing = []
+        missing, unclean = [], []
         for entry in data["pages"]:
             page = by_name.pop(entry["file"], None)
             if page is None:
@@ -205,9 +266,22 @@ class Chapter:
             page.width, page.height = entry["width"], entry["height"]
             page.layout = [Region.from_dict(r) for r in entry["layout"]]
             page.texts = [TextRegion.from_dict(t) for t in entry["texts"]]
+            cleaned = entry.get("cleaned")  # absent from files saved before it existed
+            if cleaned is not None:
+                file = chapter.folder / cleaned
+                try:
+                    page.cleaned = file.read_bytes()
+                except OSError:
+                    unclean.append(page.filename)
+                else:
+                    if file == page.cleaned_path:
+                        chapter.saved_cleaned[page] = page.cleaned
         if missing:
             log.warning("%d saved page(s) without image (%s): their regions are dropped at the next save",
                         len(missing), _names(missing))
+        if unclean:
+            log.warning("%d cleaned page(s) without patch file (%s): clean them again",
+                        len(unclean), _names(unclean))
         if by_name:
             log.info("%d image(s) not saved yet (%s): new pages without regions",
                      len(by_name), _names(list(by_name)))
@@ -219,6 +293,6 @@ def _names(files: list[str], shown: int = 3) -> str:
     return ", ".join(files[:shown]) + (", …" if len(files) > shown else "")
 
 
-def _natural_sort_key(path: Path) -> list[int | str]:
-    """'page2' before 'page10'."""
-    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", path.stem)]
+def _natural_sort_key(path: Path) -> tuple[list[int | str], str]:
+    """'page2' before 'page10'; same name: by extension."""
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", path.stem)], path.name

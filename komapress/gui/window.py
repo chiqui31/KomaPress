@@ -3,21 +3,21 @@ texts and logs on the right.
 
 [Layout]
     left     Open chapter (folder) or Open JSON / scope (all pages or current page) + Detect, OCR,
-             Order, Translate (one column) / Save / Export CSV, Import CSV (core/texts_csv.py) / Edit (undo / redo,
+             Order, Translate, Clean (one column) / Save / Export CSV, Import CSV (core/texts_csv.py) / Edit (undo / redo,
              delete), page list, current page info
     middle   page canvas (`canvas.PageCanvas`), below it: first / previous
-             page, kind checkboxes + fit page, next / last page
+             page, kind checkboxes, cleaned page view + fit page, next / last page
     right    texts of the current page in reading order, each with its
              translation below it (click: select the box; double-click: edit
-             the text; drag: reorder), log console
+             the text, or the translation on its line; drag: reorder), log console
              (records of the "komapress" logger), progress + Cancel (only
              while a step runs)
 
-[Steps: detection, OCR, order, translation]
+[Steps: detection, OCR, order, translation, cleaning]
 Run in a background thread (`worker.PageWorker`), one page at a time, so the
 window stays responsive: pages can be browsed meanwhile and Cancel stops
 before the next page (OCR: the next batch). Editing is disabled meanwhile.
-Each model is loaded on its first run (ordering needs none). The text list
+Each model is loaded on its first run (ordering and cleaning need none). The text list
 lists the texts in reading order: detection order until Order runs. The
 order then belongs to the user: rows can be dragged (undoable), a new box is
 read last, other edits never reorder; running Order again resorts them all. A run is one undo step (`StepRun`,
@@ -36,8 +36,15 @@ red row and a filled box.
 
 [Translations]
 Filled by the Translate step or imported from a .csv file (Export CSV, edit
-it outside, Import CSV); an import is one undo step, like a run. A text that
+it outside, Import CSV); an import is one undo step, like a run.
+Double-clicking the translation line of a row edits it (undoable; emptied: no
+translation). A text that
 changes loses its translation (see core/chapter.py).
+
+[Cleaned pages]
+The Clean step removes the texts from the page images (core/clean.py); the
+"cleaned" checkbox below the page shows the cleaned version where there is
+one, keeping the zoom. Saved with the chapter (see core/chapter.py).
 """
 
 from __future__ import annotations
@@ -48,8 +55,8 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import QModelIndex, QObject, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QKeySequence, QShortcut, QUndoStack
+from PySide6.QtCore import QEvent, QModelIndex, QObject, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QKeySequence, QShortcut, QUndoStack
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QListWidget,
     QInputDialog, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QStyle,
@@ -62,9 +69,10 @@ from komapress.core.chapter import Chapter, Page, Region, TextRegion
 from komapress.core.texts_csv import export_csv, import_csv
 from komapress.gui.canvas import KINDS, PageCanvas, to_pixmap
 from komapress.gui.edits import (
-    AddText, Change, ChangeRegion, DeleteText, EditCommand, EditText, MoveText, StepRun,
+    AddText, Change, ChangeRegion, DeleteText, EditCommand, EditText, EditTranslation, MoveText, StepRun,
 )
 from komapress.gui.worker import Job, PageWorker
+from komapress.pipeline.clean import clean_pages
 from komapress.pipeline.detection import detect_pages, load_detector
 from komapress.pipeline.ocr import load_ocr, ocr_pages
 from komapress.pipeline.order import order_pages
@@ -206,9 +214,13 @@ class MainWindow(QMainWindow):
         self.translate_button.setToolTip("Translate the read Japanese texts to English "
                                          "(replaces their previous translation)")
         self.translate_button.clicked.connect(self.start_translation)
+        self.clean_button = QPushButton("Clean")
+        self.clean_button.setToolTip("Remove the texts from the page images "
+                                     "(replaces the previous cleaned pages)")
+        self.clean_button.clicked.connect(self.start_clean)
 
         self.save_button = QPushButton("Save")
-        self.save_button.setToolTip("Write the chapter's JSON, in its folder (Ctrl+S)")
+        self.save_button.setToolTip("Write the chapter's JSON and its cleaned pages, in its folder (Ctrl+S)")
         self.save_button.clicked.connect(self.save_chapter)
         self.export_button = QPushButton("Export CSV…")
         self.export_button.setToolTip("Write the texts in reading order and their translations to a "
@@ -253,7 +265,8 @@ class MainWindow(QMainWindow):
         layout.addLayout(open_row)
         layout.addSpacing(8)
         layout.addWidget(self.scope_box)
-        for button in (self.detect_button, self.ocr_button, self.order_button, self.translate_button):
+        for button in (self.detect_button, self.ocr_button, self.order_button, self.translate_button,
+                       self.clean_button):
             layout.addWidget(button)  # one column, in pipeline order
         layout.addSpacing(8)
         layout.addWidget(self.save_button)
@@ -275,8 +288,11 @@ class MainWindow(QMainWindow):
         self.text_list.currentRowChanged.connect(self.on_text_row_chosen)
         self.text_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         self.text_list.itemDoubleClicked.connect(self.on_text_row_edit)
-        self.text_list.setToolTip("Reading order, translation below each text: drag a row to "
-                                  "move the text, double-click it to edit (or confirm) the text")
+        self.text_list.viewport().installEventFilter(self)  # double-click position: text or translation line
+        self.double_click_pos = QPointF()
+        self.text_list.setToolTip("Reading order, translation below each text: drag a row to move "
+                                  "the text, double-click the text to edit (or confirm) it, "
+                                  "double-click the translation to edit it")
         self.text_list.model().rowsMoved.connect(self.on_text_rows_moved)
         texts = QWidget()
         texts_layout = QVBoxLayout(texts)
@@ -325,7 +341,7 @@ class MainWindow(QMainWindow):
 
     def _build_middle_panel(self) -> QWidget:
         """Page canvas with its controls below it:
-        |<  <   [x] panel [x] bubble [x] sfx [x] text   Fit page   >  >|"""
+        |<  <   [x] panel [x] bubble [x] sfx [x] text   [x] cleaned   Fit page   >  >|"""
         icons = QStyle.StandardPixmap
         self.nav_buttons: dict[str, QToolButton] = {}
         for name, icon, tip, slot in (
@@ -348,6 +364,9 @@ class MainWindow(QMainWindow):
             box.setChecked(kind in VISIBLE_KINDS)
             box.toggled.connect(self.update_visibility)
             self.kind_boxes[kind] = box
+        self.cleaned_box = QCheckBox("cleaned")
+        self.cleaned_box.setToolTip("Show the page without its texts (Clean step), where it was cleaned")
+        self.cleaned_box.toggled.connect(lambda _on: self.refresh_image())
         fit = QPushButton("Fit page")
         fit.setToolTip("Reset the zoom so the whole page fits the panel (F)")
         fit.clicked.connect(self.view.fit)
@@ -359,6 +378,8 @@ class MainWindow(QMainWindow):
         controls.addStretch(1)
         for box in self.kind_boxes.values():
             controls.addWidget(box)
+        controls.addSpacing(12)
+        controls.addWidget(self.cleaned_box)
         controls.addSpacing(12)
         controls.addWidget(fit)
         controls.addStretch(1)
@@ -405,6 +426,9 @@ class MainWindow(QMainWindow):
                 chapter = Chapter.load_json(path)
             if chapter.json_path.is_file():
                 log.info("Loaded regions from %s", chapter.json_path)
+                cleaned = sum(p.cleaned is not None for p in chapter.pages)
+                if cleaned:
+                    log.info("Loaded %d cleaned page(s): tick \"cleaned\" below the page to show them", cleaned)
         except Exception as exc:
             log.error("Could not open %s: %s", path, exc)
             return
@@ -437,7 +461,7 @@ class MainWindow(QMainWindow):
             return False
         path = self.chapter.json_path
         try:
-            self.chapter.save_json()
+            self.chapter.save()
         except OSError as exc:
             log.error("Could not save %s: %s", path, exc)
             return False
@@ -523,7 +547,7 @@ class MainWindow(QMainWindow):
             return
         page = self.chapter.pages[index]
         try:
-            rgb = page.load_image()
+            rgb = self.page_image(page)
         except (OSError, ValueError) as exc:
             self.view.clear_page()
             self.update_counts(None)
@@ -537,6 +561,22 @@ class MainWindow(QMainWindow):
         self.limit_splitter()  # the new page may have another aspect ratio
         self.page_info.setText(f"Page {index + 1} / {len(self.chapter.pages)}\n"
                                f"{page.filename}  ({page.width}x{page.height})")
+
+    def page_image(self, page: Page):
+        """Pixels to show: the cleaned page when asked for and there is one,
+        else the original (always decoded: it gives the page size)."""
+        rgb = page.load_image()
+        cleaned = page.load_cleaned(rgb) if self.cleaned_box.isChecked() else None
+        return cleaned if cleaned is not None else rgb
+
+    def refresh_image(self) -> None:
+        """Show the current page's cleaned / original image, keeping the zoom."""
+        page = self.current_page
+        if page is not None:
+            try:
+                self.view.set_image(to_pixmap(self.page_image(page)))
+            except (OSError, ValueError) as exc:
+                log.error("%s: %s", page.filename, exc)
 
     def step(self, delta: int) -> None:
         row = self.page_list.currentRow() + delta
@@ -647,12 +687,40 @@ class MainWindow(QMainWindow):
             self.kind_boxes[EDIT_KIND].setChecked(True)  # hidden boxes can't be selected
             self.view.select(self.text_rows[row])
 
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if obj is self.text_list.viewport() and event.type() == QEvent.Type.MouseButtonDblClick:
+            self.double_click_pos = event.position()  # read by on_text_row_edit, emitted right after
+        return super().eventFilter(obj, event)
+
+    def _on_translation_line(self, item: QListWidgetItem) -> bool:
+        """Whether the last double-click on `item` hit its translation line
+        (below the text, which may wrap over several lines)."""
+        lines = item.text().split("\n")
+        if len(lines) < 2:
+            return False
+        style = self.text_list.style()
+        rect = self.text_list.visualItemRect(item)
+        margin = style.pixelMetric(style.PixelMetric.PM_FocusFrameHMargin) + 1  # text margin, each side
+        area = QRect(0, 0, rect.width() - 2 * margin, 1 << 20)
+        metrics = QFontMetrics(item.font())
+        flags = int(Qt.TextFlag.TextWordWrap)
+        text_height = metrics.boundingRect(area, flags, lines[0]).height()
+        top = rect.top() + (rect.height() - metrics.boundingRect(area, flags, item.text()).height()) / 2
+        return self.double_click_pos.y() >= top + text_height
+
     def on_text_row_edit(self, item: QListWidgetItem) -> None:
         row = self.text_list.row(item)
         page = self.current_page
         if page is None or self.busy or not 0 <= row < len(self.text_rows):
             return
         region = self.text_rows[row]
+        if self._on_translation_line(item):
+            translation, ok = QInputDialog.getText(self, "Edit translation", f"Translation {row + 1}:",
+                                                   text=region.translation or "")
+            translation = translation.strip() or None
+            if ok and translation != region.translation:
+                self._push(EditTranslation(self.page_edited, page, region, translation))
+            return
         text, ok = QInputDialog.getText(self, "Edit text", f"Text {row + 1}:", text=region.text or "")
         if ok:
             self._push(EditText(self.page_edited, page, region, text.strip()))
@@ -685,6 +753,7 @@ class MainWindow(QMainWindow):
         self.ocr_button.setEnabled(has_pages and idle)
         self.order_button.setEnabled(has_pages and idle)
         self.translate_button.setEnabled(has_pages and idle)
+        self.clean_button.setEnabled(has_pages and idle)
         self.scope_box.setEnabled(has_pages and idle)
         self.save_button.setEnabled(self.chapter is not None and idle)
         self.export_button.setEnabled(self.chapter is not None and idle)
@@ -732,6 +801,11 @@ class MainWindow(QMainWindow):
         snapshot = lambda pages: [(p, e, "translation", e.translation) for p in pages for e in p.texts]
         self._start_step("translation", load_translator, translate_pages, snapshot)
 
+    def start_clean(self) -> None:
+        # A cleaning run replaces the cleaned image of each page
+        snapshot = lambda pages: [(p, p, "cleaned", p.cleaned) for p in pages]
+        self._start_step("cleaning", None, clean_pages, snapshot)
+
     def _start_step(
         self,
         name: str,
@@ -757,7 +831,7 @@ class MainWindow(QMainWindow):
         self.worker.page_done.connect(self.on_page_done)
         self.worker.finished.connect(self.on_step_finished)
         self.update_buttons()
-        log.info("%s: %d page(s)...", name[0].upper() + name[1:], len(targets))  # "OCR", "Detection", "Order", "Translation"
+        log.info("%s: %d page(s)...", name[0].upper() + name[1:], len(targets))  # "OCR", "Detection", "Order", "Translation", "Cleaning"
         self.worker.start()
 
     def on_page_done(self, index: int) -> None:
@@ -802,6 +876,8 @@ class MainWindow(QMainWindow):
             self.update_counts(page)
             self.update_visibility()
             self.update_text_list(page)
+            if self.cleaned_box.isChecked():
+                self.refresh_image()  # a cleaning run undone / redone
 
     # Logs ---------------------------------------------------------------------
 

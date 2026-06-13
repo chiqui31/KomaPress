@@ -190,6 +190,7 @@ class PageCanvas(QGraphicsView):
         self.layers: dict[str, list[QGraphicsPolygonItem]] = {}
         self.items_by_region: dict[Region, QGraphicsPolygonItem] = {}
         self.regions: dict[QGraphicsPolygonItem, Region] = {}
+        self.page_item: QGraphicsPixmapItem | None = None
         self.hovered: QGraphicsPolygonItem | None = None
         self.selected: Region | None = None
         self.hover_label = OutlinedText()
@@ -213,6 +214,7 @@ class PageCanvas(QGraphicsView):
         scene.clear()
         scene.setSceneRect(QRectF())
         self.layers, self.items_by_region, self.regions = {}, {}, {}
+        self.page_item = None
 
     def show_page(self, pixmap: QPixmap, regions: list[Region]) -> None:
         self.clear_page()
@@ -221,6 +223,7 @@ class PageCanvas(QGraphicsView):
         page.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
         page.setZValue(-1)
         scene.addItem(page)
+        self.page_item = page
         scene.setSceneRect(page.boundingRect())
         self.hover_label.hide()
         scene.addItem(self.hover_label)
@@ -228,6 +231,12 @@ class PageCanvas(QGraphicsView):
         scene.addItem(self.draw_preview)
         self.set_regions(regions)
         self.fit()
+
+    def set_image(self, pixmap: QPixmap) -> None:
+        """Swap the page image for another one of the same size (cleaned /
+        original), keeping the regions and the zoom."""
+        if self.page_item is not None:
+            self.page_item.setPixmap(pixmap)
 
     def set_regions(self, regions: list[Region], select: Region | None = None) -> None:
         """(Re)draw the regions without touching the page image or the zoom.
