@@ -80,16 +80,17 @@ class MoveText(EditCommand):
 
 class ChangeRegion(EditCommand):
     """New box for a text region: it becomes a "user" region (its mask is
-    dropped: polygon = box corners, confidence 1.0) and loses its OCR text and
-    translation, which no longer match the box (undo brings all of them back)."""
-    FIELDS = ("box", "polygon", "conf", "source", "text", "text_conf", "translation")
+    dropped: its only polygon = box corners, confidence 1.0) and loses its OCR
+    text and translation, which no longer match the box (undo brings all of them
+    back)."""
+    FIELDS = ("box", "polygons", "conf", "source", "text", "text_conf", "translation")
 
     def __init__(self, on_done: OnDone, page: Page, region: TextRegion, text: str, box: Box) -> None:
         super().__init__(on_done, page, text)
         self.region = region
         self.old = {f: getattr(region, f) for f in self.FIELDS}
-        self.new = {"box": box, "polygon": box.corners(), "conf": 1.0, "source": "user", "text": None,
-                    "text_conf": None, "translation": None}
+        self.new = {"box": box, "polygons": [box.corners()], "conf": 1.0, "source": "user",
+                    "text": None, "text_conf": None, "translation": None}
 
     def _apply(self, values: dict) -> None:
         for name, value in values.items():

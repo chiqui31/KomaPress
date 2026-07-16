@@ -5,12 +5,14 @@ load.
 Coordinates are pixels of the original image file.
 
 [Regions]
-    Region       panel, bubble or sfx: a mask polygon, nothing else
-    TextRegion   text: its mask polygon + a `Box` (rotated rectangle, see
+    Region       panel, bubble or sfx: its mask polygons, nothing else
+    TextRegion   text: its mask polygons + a `Box` (rotated rectangle, see
                  core/box.py) that the user edits and OCR reads, + the text,
                  its confidence and its English translation
-A text box drawn or edited by the user has no mask any more: its polygon is
-the 4 corners of its box, and its confidence 1.0. Likewise a text typed or
+A mask is one polygon per part, largest first: several when the detector
+found a region in distant pieces (e.g. the glyphs of one sfx). A text box
+drawn or edited by the user has no mask any more: its only polygon is the 4
+corners of its box, and its confidence 1.0. Likewise a text typed or
 confirmed by the user has the text confidence 1.0; a text read below
 OCR_FLAG_CONF is doubtful until then. A translation belongs to its text: it
 is cleared whenever the text changes.
@@ -25,7 +27,9 @@ between regions is kept (texts are edited freely: none could stay right).
 [JSON]
 A chapter is saved in its own folder, next to the images: `<folder name>.json`
 by default, or the file it was loaded from. Pages are matched to the images
-by file name; the images are never copied into it. On load:
+by file name; the images are never copied into it. A region's mask is saved
+as `polygons` (list of parts); files saved before that have a single
+`polygon`, loaded as a one-part mask. On load:
     saved page, no image    warning; its regions are dropped at the next save
     image, no saved page    info; a new page without regions
     image size changed      warning when the image is first loaded (likely
@@ -69,24 +73,30 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 class Region:
     kind: str           # "panel", "bubble", "sfx" ("text": TextRegion)
     conf: float
-    polygon: np.ndarray  # (N, 2) float32
+    polygons: list[np.ndarray]  # mask parts, (N, 2) float32 each, see [Regions]
+
+    @property
+    def points(self) -> np.ndarray:
+        """Vertices of every part, (N, 2): for extents and box fitting."""
+        return np.concatenate(self.polygons)
 
     @property
     def bbox(self) -> tuple[float, float, float, float]:
-        """x1, y1, x2, y2 of the axis-aligned box around the polygon."""
-        (x1, y1), (x2, y2) = self.polygon.min(axis=0), self.polygon.max(axis=0)
+        """x1, y1, x2, y2 of the axis-aligned box around the mask."""
+        points = self.points
+        (x1, y1), (x2, y2) = points.min(axis=0), points.max(axis=0)
         return float(x1), float(y1), float(x2), float(y2)
 
     def to_dict(self) -> dict:
         return {
             "kind": self.kind,
             "conf": round(self.conf, 4),
-            "polygon": np.round(self.polygon, 1).tolist(),
+            "polygons": _save_polygons(self.polygons),
         }
 
     @staticmethod
     def from_dict(data: dict) -> Region:
-        return Region(data["kind"], data["conf"], np.asarray(data["polygon"], np.float32))
+        return Region(data["kind"], data["conf"], _load_polygons(data))
 
 
 @dataclass(eq=False)
@@ -100,7 +110,7 @@ class TextRegion(Region):
     @classmethod
     def drawn(cls, box: Box) -> TextRegion:
         """Text box drawn by the user: no mask, confidence 1.0."""
-        return cls("text", 1.0, box.corners(), box, source="user")
+        return cls("text", 1.0, [box.corners()], box, source="user")
 
     @property
     def doubtful(self) -> bool:
@@ -111,7 +121,7 @@ class TextRegion(Region):
         """No "kind": a page's `texts` hold texts only."""
         return {
             "conf": round(self.conf, 4),
-            "polygon": np.round(self.polygon, 1).tolist(),
+            "polygons": _save_polygons(self.polygons),
             "source": self.source,
             "box": self.box.to_dict(),
             "text": self.text,
@@ -123,9 +133,20 @@ class TextRegion(Region):
     def from_dict(data: dict) -> TextRegion:
         """`text_conf` and `translation` are absent from files saved before
         they existed."""
-        return TextRegion("text", data["conf"], np.asarray(data["polygon"], np.float32),
+        return TextRegion("text", data["conf"], _load_polygons(data),
                           Box.from_dict(data["box"]), data["source"], data["text"],
                           data.get("text_conf"), data.get("translation"))
+
+
+def _save_polygons(polygons: list[np.ndarray]) -> list:
+    return [np.round(p, 1).tolist() for p in polygons]
+
+
+def _load_polygons(data: dict) -> list[np.ndarray]:
+    """`polygons`, or the single `polygon` of older files (see [JSON])."""
+    if "polygons" in data:
+        return [np.asarray(p, np.float32).reshape(-1, 2) for p in data["polygons"]]
+    return [np.asarray(data["polygon"], np.float32).reshape(-1, 2)]
 
 
 class Page:

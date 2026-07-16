@@ -25,9 +25,10 @@ calls `set_regions` to redraw.
 
 [Qt scene]
 One QGraphicsScene in image pixels (= JSON coordinates): the page pixmap at
-the bottom, one polygon item per region above it, one hover label on top.
-Every region is drawn as its mask polygon; a selected text region also shows
-its box (thin outline + handles), which is what is edited and OCR reads.
+the bottom, one path item per region above it, one hover label on top.
+Every region is drawn as its mask (a subpath per part); a selected text
+region also shows its box (thin outline + handles), which is what is edited
+and OCR reads.
 While a box is dragged, its item previews the box (an edit drops the mask).
 Items are grouped by kind so that a checkbox shows / hides a whole kind in
 one call. Selection handles are painted over the scene in screen pixels
@@ -51,7 +52,7 @@ from PySide6.QtGui import (
     QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QTransform,
 )
 from PySide6.QtWidgets import (
-    QApplication, QGraphicsItem, QGraphicsPixmapItem, QGraphicsPolygonItem, QGraphicsRectItem,
+    QApplication, QGraphicsItem, QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsRectItem,
     QGraphicsScene, QGraphicsView,
 )
 
@@ -101,6 +102,15 @@ def to_pixmap(rgb: np.ndarray) -> QPixmap:
 
 def to_qpolygon(polygon: np.ndarray) -> QPolygonF:
     return QPolygonF([QPointF(float(x), float(y)) for x, y in polygon])
+
+
+def to_path(polygons: list[QPolygonF]) -> QPainterPath:
+    """Outline of a mask: one closed subpath per part."""
+    path = QPainterPath()
+    for polygon in polygons:
+        path.addPolygon(polygon)
+        path.closeSubpath()
+    return path
 
 
 def _frame(region: TextRegion) -> QRectF:
@@ -165,7 +175,7 @@ class _Drag:
     start: QPointF                    # scene position (view position for "pan")
     region: Region | None = None    # moved / resized / rotated region, or region
                                       # clicked when "draw" ends up being a simple click
-    origin: QPolygonF | None = None   # its outline (mask) when the drag started
+    origin: QPainterPath | None = None  # its outline (mask) when the drag started
     handle: str = ""                  # resize handle name
     started: bool = False             # mouse went past the drag distance
     frame: QRectF | None = None       # its frame and angle now (preview; see
@@ -187,11 +197,11 @@ class PageCanvas(QGraphicsView):
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setBackgroundBrush(QColor(45, 45, 48))
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)  # Space / Escape keys
-        self.layers: dict[str, list[QGraphicsPolygonItem]] = {}
-        self.items_by_region: dict[Region, QGraphicsPolygonItem] = {}
-        self.regions: dict[QGraphicsPolygonItem, Region] = {}
+        self.layers: dict[str, list[QGraphicsPathItem]] = {}
+        self.items_by_region: dict[Region, QGraphicsPathItem] = {}
+        self.regions: dict[QGraphicsPathItem, Region] = {}
         self.page_item: QGraphicsPixmapItem | None = None
-        self.hovered: QGraphicsPolygonItem | None = None
+        self.hovered: QGraphicsPathItem | None = None
         self.selected: Region | None = None
         self.hover_label = OutlinedText()
         self.draw_preview = QGraphicsRectItem()
@@ -261,9 +271,9 @@ class PageCanvas(QGraphicsView):
             self.viewport().update()
             self.selection_changed.emit(None)  # the selected region was removed
 
-    def _add_region(self, e: Region) -> QGraphicsPolygonItem:
+    def _add_region(self, e: Region) -> QGraphicsPathItem:
         color = COLORS.get(e.kind, QColor(200, 200, 200))
-        item = QGraphicsPolygonItem(to_qpolygon(e.polygon))
+        item = QGraphicsPathItem(to_path([to_qpolygon(p) for p in e.polygons]))
         item.setPen(self._pen(color, LINE_WIDTH))
         fill = QColor(color)
         fill.setAlpha(DOUBT_FILL_ALPHA if isinstance(e, TextRegion) and e.doubtful else FILL_ALPHA)
@@ -325,7 +335,7 @@ class PageCanvas(QGraphicsView):
         self._set_selected(region)
         self.ensureVisible(item, 40, 40)
 
-    def _set_hovered(self, item: QGraphicsPolygonItem | None) -> None:
+    def _set_hovered(self, item: QGraphicsPathItem | None) -> None:
         """Thicker outline + confidence label on the region under the mouse."""
         if item is self.hovered:
             return
@@ -342,10 +352,10 @@ class PageCanvas(QGraphicsView):
         if isinstance(e, TextRegion) and e.text_conf is not None:
             label += f"  OCR {e.text_conf:.2f}"
         self.hover_label.set_text(label, color)
-        self.hover_label.setPos(item.polygon().boundingRect().topLeft())
+        self.hover_label.setPos(item.path().boundingRect().topLeft())
         self.hover_label.show()
 
-    def _region_at(self, scene_pos: QPointF, editable: bool = False) -> QGraphicsPolygonItem | None:
+    def _region_at(self, scene_pos: QPointF, editable: bool = False) -> QGraphicsPathItem | None:
         """Smallest visible region under the point (a text inside a bubble
         inside a panel -> the text), among the editable kinds if `editable`."""
         hits = [
@@ -431,14 +441,14 @@ class PageCanvas(QGraphicsView):
             item = self.items_by_region[self.selected]
             frame, angle = self._selected_box()
             mode = "rotate" if handle == "rotate" else "resize"
-            self.drag = _Drag(mode, scene_pos, self.selected, item.polygon(), handle,
+            self.drag = _Drag(mode, scene_pos, self.selected, item.path(), handle,
                               frame=frame, angle=angle)
             return
         item = self._region_at(scene_pos, editable=True)
         clicked = self.regions[item] if item is not None else None
         if clicked is not None and clicked is self.selected:
             frame, angle = self._selected_box()
-            self.drag = _Drag("move", scene_pos, clicked, item.polygon(), frame=frame, angle=angle)
+            self.drag = _Drag("move", scene_pos, clicked, item.path(), frame=frame, angle=angle)
         elif self.page_rect.contains(scene_pos):
             self.drag = _Drag("draw", scene_pos, clicked)  # click = select `clicked`
         else:
@@ -470,11 +480,11 @@ class PageCanvas(QGraphicsView):
             start = _frame(drag.region)
             dx, dy = self._clamped_move(_box(start, drag.angle).boundingRect(), scene_pos - drag.start)
             drag.frame = start.translated(dx, dy)
-            item.setPolygon(_box(drag.frame, drag.angle))
+            item.setPath(to_path([_box(drag.frame, drag.angle)]))
         elif drag.mode == "resize":
             item = self.items_by_region[drag.region]
             drag.frame = self._resized(_frame(drag.region), drag.angle, drag.handle, scene_pos)
-            item.setPolygon(_box(drag.frame, drag.angle))
+            item.setPath(to_path([_box(drag.frame, drag.angle)]))
         elif drag.mode == "rotate":
             item = self.items_by_region[drag.region]
             c = drag.frame.center()
@@ -484,7 +494,7 @@ class PageCanvas(QGraphicsView):
             if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
                 angle = round(angle / ROTATE_SNAP) * ROTATE_SNAP
             drag.angle = (angle + 180) % 360 - 180  # -180 <= angle < 180
-            item.setPolygon(_box(drag.frame, drag.angle))
+            item.setPath(to_path([_box(drag.frame, drag.angle)]))
         elif drag.mode == "draw":
             self.draw_preview.setPen(self._pen(QColor(255, 255, 255), LINE_WIDTH))
             self.draw_preview.setRect(QRectF(drag.start, self._clamped(scene_pos)).normalized())
@@ -515,7 +525,7 @@ class PageCanvas(QGraphicsView):
             elif drag.mode == "rotate" and drag.angle != drag.region.box.angle:
                 self.region_rotated.emit(drag.region, drag.angle)
             else:  # no change, or too small: back to the mask
-                self.items_by_region[drag.region].setPolygon(drag.origin)
+                self.items_by_region[drag.region].setPath(drag.origin)
         elif drag.mode == "draw":
             box = self.draw_preview.rect()
             self.draw_preview.hide()

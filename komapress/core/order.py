@@ -70,20 +70,22 @@ EPSILON = 1e-6
 class _Node:
     """A region (None: fake panel) and its geometry while ordering."""
     region: Region | None
-    polygon: np.ndarray
+    polygons: list[np.ndarray]  # mask parts
     bbox: tuple[float, float, float, float] = (0, 0, 0, 0)
     area: float = 0.0
     centroid: tuple[float, float] = (0, 0)
     children: list[_Node] = field(default_factory=list)
 
     def __post_init__(self) -> None:
-        (x1, y1), (x2, y2) = self.polygon.min(axis=0), self.polygon.max(axis=0)
+        points = np.concatenate(self.polygons)
+        (x1, y1), (x2, y2) = points.min(axis=0), points.max(axis=0)
         self.bbox = float(x1), float(y1), float(x2), float(y2)
-        m = cv2.moments(self.polygon.astype(np.float32))
-        if m["m00"] > EPSILON:
-            self.area = float(m["m00"])
-            self.centroid = float(m["m10"] / m["m00"]), float(m["m01"] / m["m00"])
-        else:  # degenerate polygon: its bounding box
+        moments = [cv2.moments(p.astype(np.float32)) for p in self.polygons]
+        m00, m10, m01 = (sum(m[k] for m in moments) for k in ("m00", "m10", "m01"))
+        if m00 > EPSILON:
+            self.area = float(m00)
+            self.centroid = float(m10 / m00), float(m01 / m00)
+        else:  # degenerate mask: its bounding box
             self.area = (x2 - x1) * (y2 - y1)
             self.centroid = (x1 + x2) / 2, (y1 + y2) / 2
 
@@ -105,9 +107,9 @@ def order_page(page: Page) -> None:
 def tree(page: Page) -> list[_Node]:
     """Top level of the hierarchy (see [Containers]): panels, fake ones
     included, and the regions outside any panel, each holding its content."""
-    nodes = [_Node(r, r.polygon) for r in page.regions]
+    nodes = [_Node(r, r.polygons) for r in page.regions]
     panels = [n for n in nodes if n.kind == "panel"]
-    panels += [_Node(None, p) for p in _fake_panels(page, panels)]
+    panels += [_Node(None, [p]) for p in _fake_panels(page, panels)]
     bubbles = [n for n in nodes if n.kind == "bubble"]
 
     free: list[_Node] = []
@@ -127,8 +129,8 @@ def tree(page: Page) -> list[_Node]:
 def text_bubbles(page: Page) -> dict[TextRegion, Region | None]:
     """The bubble holding each text of `page` (see [Containers]), None when
     it is in none."""
-    bubbles = [_Node(r, r.polygon) for r in page.layout if r.kind == "bubble"]
-    found = {t: _best_container(_Node(t, t.polygon), bubbles) for t in page.texts}
+    bubbles = [_Node(r, r.polygons) for r in page.layout if r.kind == "bubble"]
+    found = {t: _best_container(_Node(t, t.polygons), bubbles) for t in page.texts}
     return {t: n.region if n is not None else None for t, n in found.items()}
 
 
@@ -148,8 +150,9 @@ def _upright(panel: _Node) -> list[_Node]:
     if len(panel.children) < 2 or len(tilts) <= TILT_SHARE * len(panel.children):
         return panel.children
     m = cv2.getRotationMatrix2D(panel.centroid, float(np.median(tilts)), 1.0)
-    return [_Node(c.region, cv2.transform(c.polygon.reshape(-1, 1, 2).astype(np.float32), m).reshape(-1, 2),
-                  children=c.children) for c in panel.children]
+    turn = lambda p: cv2.transform(p.reshape(-1, 1, 2).astype(np.float32), m).reshape(-1, 2)
+    return [_Node(c.region, [turn(p) for p in c.polygons], children=c.children)
+            for c in panel.children]
 
 
 def _tilt(node: _Node) -> float:
@@ -188,16 +191,16 @@ def _containment(container: _Node, element: _Node) -> float:
     size = (max(int((y2 - y1) * scale) + 1, 2), max(int((x2 - x1) * scale) + 1, 2))
     origin = np.array([x1, y1], np.float32)
 
-    def mask(polygon: np.ndarray) -> np.ndarray:
+    def mask(polygons: list[np.ndarray]) -> np.ndarray:
         m = np.zeros(size, np.uint8)
-        cv2.fillPoly(m, [((polygon - origin) * scale).astype(np.int32)], 1)
+        cv2.fillPoly(m, [((p - origin) * scale).astype(np.int32) for p in polygons], 1)
         return m
 
-    inside = mask(element.polygon)
+    inside = mask(element.polygons)
     area = int(inside.sum())
     if area == 0:
         return 0.0
-    return int(np.logical_and(inside, mask(container.polygon)).sum()) / area
+    return int(np.logical_and(inside, mask(container.polygons)).sum()) / area
 
 
 def _best_container(element: _Node, candidates: list[_Node]) -> _Node | None:
@@ -216,7 +219,7 @@ def _fake_panels(page: Page, panels: list[_Node]) -> list[np.ndarray]:
     holes = np.zeros((h, w), np.uint8)
     cv2.rectangle(holes, (x1, y1), (x2, y2), 255, -1)
     for p in panels:
-        cv2.fillPoly(holes, [p.polygon.astype(np.int32)], 0)
+        cv2.fillPoly(holes, [q.astype(np.int32) for q in p.polygons], 0)
     size = max(int(FAKE_GUTTER * min(w, h)), 1)
     holes = cv2.morphologyEx(holes, cv2.MORPH_OPEN, np.ones((size, size), np.uint8))  # gutters off
     contours, _ = cv2.findContours(holes, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)

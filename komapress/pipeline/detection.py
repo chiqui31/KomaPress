@@ -3,8 +3,8 @@
 Progress goes to the "komapress" logger: the terminal prints it, the GUI
 shows it in its console panel.
 
-Text regions keep their mask polygon and get a box fitted to it (rotated
-when the text is clearly tilted, see `Box.fit` in core/box.py).
+Text regions keep their mask polygons and get a box fitted to all of them
+(rotated when the text is clearly tilted, see `Box.fit` in core/box.py).
 """
 
 from __future__ import annotations
@@ -12,6 +12,8 @@ from __future__ import annotations
 import logging
 import time
 from typing import Callable, Sequence
+
+import numpy as np
 
 from komapress import config
 from komapress.core.box import Box
@@ -38,8 +40,8 @@ def detect_page(detector: YoloSeg, page: Page) -> None:
 
 def _to_region(d: Detection) -> Region:
     if d.label == "text":
-        return TextRegion(d.label, d.conf, d.polygon, Box.fit(d.polygon))
-    return Region(d.label, d.conf, d.polygon)
+        return TextRegion(d.label, d.conf, d.polygons, Box.fit(np.concatenate(d.polygons)))
+    return Region(d.label, d.conf, d.polygons)
 
 
 def detect_pages(

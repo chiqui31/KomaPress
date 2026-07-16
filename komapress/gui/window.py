@@ -72,7 +72,7 @@ from komapress.gui.edits import (
     AddText, Change, ChangeRegion, DeleteText, EditCommand, EditText, EditTranslation, MoveText, StepRun,
 )
 from komapress.gui.worker import Job, PageWorker
-from komapress.pipeline.clean import clean_pages
+from komapress.pipeline.clean import clean_pages, load_inpainter
 from komapress.pipeline.detection import detect_pages, load_detector
 from komapress.pipeline.ocr import load_ocr, ocr_pages
 from komapress.pipeline.order import order_pages
@@ -804,7 +804,7 @@ class MainWindow(QMainWindow):
     def start_clean(self) -> None:
         # A cleaning run replaces the cleaned image of each page
         snapshot = lambda pages: [(p, p, "cleaned", p.cleaned) for p in pages]
-        self._start_step("cleaning", None, clean_pages, snapshot)
+        self._start_step("cleaning", load_inpainter, clean_pages, snapshot)
 
     def _start_step(
         self,

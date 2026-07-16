@@ -1,7 +1,10 @@
 """YOLOv11 instance-segmentation ONNX wrapper.
 
-YoloSeg.inference(rgb_page) -> list[Detection(label, conf, bbox, polygon)] in
+YoloSeg.inference(rgb_page) -> list[Detection(label, conf, bbox, polygons)] in
 pixels of the given image.
+
+A mask may have several parts (e.g. the distant glyphs of one sfx): every
+part at least MIN_PART_AREA of the largest one is kept, smaller ones are noise.
 
 ONNX I/O (rectangular input: fixed height, dynamic width multiple of stride=32)
   - Inputs:     'images'       (B, 3, 1024, W)       float32 in [0, 1]
@@ -25,7 +28,8 @@ class Detection(NamedTuple):
     label: str                               # one of YoloSeg.CLASSES
     conf: float
     bbox: tuple[float, float, float, float]  # x1, y1, x2, y2
-    polygon: np.ndarray                      # (N >= 3, 2) float32
+    polygons: list[np.ndarray]               # mask parts, (N >= 3, 2) float32 each,
+                                             # largest first
 
 
 class _Letterbox(NamedTuple):
@@ -45,6 +49,7 @@ class YoloSeg:
     PAD_COLOR = (114, 114, 114)
     NUM_COEFFS = 32
     MASK_STRIDE = 4  # prototype grid = network input / MASK_STRIDE
+    MIN_PART_AREA = 0.1  # mask parts kept: area fraction of the largest one
 
     def __init__(
         self,
@@ -144,19 +149,20 @@ class YoloSeg:
                 self.CLASSES[int(class_ids[i])],
                 float(scores[i]),
                 cast(tuple[float, float, float, float], tuple(boxes[i].tolist())),
-                self._mask_polygon(protos, coeffs[i], boxes[i], lb),
+                self._mask_polygons(protos, coeffs[i], boxes[i], lb),
             )
             for i in np.asarray(kept, dtype=int).ravel()
         ]
 
-    def _mask_polygon(
+    def _mask_polygons(
         self,
         protos: np.ndarray,
         coeffs: np.ndarray,
         box: np.ndarray,
         lb: _Letterbox,
-    ) -> np.ndarray:
-        """Compute polygon of detection (largest mask contour inside `box`).
+    ) -> list[np.ndarray]:
+        """Compute polygons of detection (mask contours inside `box`, largest
+        first, those below MIN_PART_AREA of the largest dropped).
         Falls back to bounding box rectangle if mask is empty or degenerate."""
         x1, y1 = int(box[0]), int(box[1])
         x2 = min(int(np.ceil(box[2])), lb.orig_w)
@@ -164,7 +170,7 @@ class YoloSeg:
         w, h = x2 - x1, y2 - y1
         rect = np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], np.float32)
         if w < 1 or h < 1:
-            return rect
+            return [rect]
 
         # Original pixel -> prototype cell (0.5 offset for pixel center)
         # u = ((x + 0.5) * scale + pad) / stride - 0.5
@@ -178,7 +184,7 @@ class YoloSeg:
         px1, px2 = max(0, int(u0) - 1), min(proto_w, int(u0 + a * w) + 2)
         py1, py2 = max(0, int(v0) - 1), min(proto_h, int(v0 + a * h) + 2)
         if px2 - px1 < 2 or py2 - py1 < 2:
-            return rect
+            return [rect]
 
         # Mask logits for box window, warped to box pixels
         window = protos[:, py1:py2, px1:px2]
@@ -190,16 +196,14 @@ class YoloSeg:
             borderMode=cv2.BORDER_REPLICATE,
         )
 
-        # Binarize and find largest contour (logit > 0 <=> sigmoid(logit) > 0.5)
+        # Binarize and find contours (logit > 0 <=> sigmoid(logit) > 0.5)
         mask = (region > 0).astype(np.uint8)
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_TC89_L1)
-        if not contours:
-            return rect
-        largest = max(contours, key=cv2.contourArea)
-        if len(largest) < 3:
-            return rect
+        parts = sorted(((cv2.contourArea(c), c) for c in contours if len(c) >= 3),
+                       key=lambda p: p[0], reverse=True)
+        if not parts or parts[0][0] <= 0:
+            return [rect]
 
-        poly = largest.reshape(-1, 2).astype(np.float32)
-        poly[:, 0] += x1
-        poly[:, 1] += y1
-        return poly
+        offset = np.array([x1, y1], np.float32)
+        return [c.reshape(-1, 2).astype(np.float32) + offset
+                for area, c in parts if area >= self.MIN_PART_AREA * parts[0][0]]

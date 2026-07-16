@@ -30,15 +30,19 @@ Models are not in the repository. Put them here (or change their paths in
 
 ```
 models/
-├── yolo11s-seg.onnx          detection
-├── manga-ocr-onnx/           OCR (MangaOCR, ONNX export)
+├── yolo11s-seg.onnx              detection
+├── manga-ocr-onnx/               OCR (MangaOCR, ONNX export)
 │   ├── encoder_model.onnx
 │   ├── decoder_model.onnx
 │   └── vocab.txt
-└── sugoi-v4-ja-en-ctranslate2/   translation (Sugoi v4, CTranslate2)
-    ├── model.bin, config.json
-    ├── source_vocabulary.json, target_vocabulary.json
-    └── spm.ja.nopretok.model, spm.en.nopretok.model
+├── sugoi-v4-ja-en-ctranslate2/   translation (Sugoi v4, CTranslate2)
+│   ├── model.bin
+│   ├── config.json
+│   ├── source_vocabulary.json
+│   ├── target_vocabulary.json
+│   ├── spm.ja.nopretok.model
+│   └── spm.en.nopretok.model
+└── lama-manga.onnx               cleaning (LaMa, manga weights)
 ```
 
 - Detection: YOLOv11 segmentation model from
@@ -46,6 +50,7 @@ models/
 - OCR: MangaOCR files from [https://huggingface.co/mayocream/manga-ocr-onnx](https://huggingface.co/mayocream/manga-ocr-onnx)
 - Translation: Sugoi v4 files from [https://huggingface.co/entai2965/sugoi-v4-ja-en-ctranslate2](https://huggingface.co/entai2965/sugoi-v4-ja-en-ctranslate2)
   (all files side by side in one folder)
+- Cleaning: `lama-manga.onnx` from [https://huggingface.co/mayocream/lama-manga-onnx](https://huggingface.co/mayocream/lama-manga-onnx)
 
 ## Usage
 
@@ -147,16 +152,17 @@ leaves the text untranslated. The import is a single undo step.
 
 ### Cleaning
 
-*Clean* removes the texts from the page images (texts read or not), one text
-at a time:
+*Clean* removes the texts from the page images (texts read or not; sfx are
+kept). Each text is masked by its polygons grown by 2 pixels: the detected
+polygon already holds the glyphs and their outline.
 
-- the background is sampled in a ring around the text polygon (inside a
-  bubble: never on the bubble outline) and fitted with a smooth surface, so
-  gradients are followed;
-- on a uniform background (most bubbles, white or black, and caption boxes)
-  the text area is filled with that surface;
-- otherwise (screentone, patterns, art) the text pixels are inpainted with
-  OpenCV Telea: expect smudges there, mainly under outlined text.
+- On a uniform background (white, black or a smooth gradient, fitted around
+  the text: most bubbles, caption boxes, page margins) the mask is filled with
+  that background. Inside a bubble, only the part of the mask off the bubble
+  outline.
+- Everything else (texts over art or screentone, a patterned bubble, the
+  part of a text crossing the bubble outline or leaving the bubble) is
+  redrawn by LaMa, by windows around groups of close texts.
 
 Tick `cleaned` below the page to see the result. Only the replaced pixels are
 kept, as a transparent image of the page size (a patch) to lay over the
@@ -179,18 +185,20 @@ No link between regions is saved. `cleaned` is the path of the page's patch
 (see *Cleaning*), relative to the chapter folder, or `null` if the page is not
 cleaned.
 
-- `layout`: `kind`, `conf` and the mask `polygon` of each region.
-- `texts`: `conf`, `polygon`, a `box` (`center`, `size`, `angle` in degrees,
+- `layout`: `kind`, `conf` and the mask `polygons` of each region (one
+  polygon per part: a mask may be in pieces, e.g. the distant glyphs of an
+  sfx; files with a single `polygon` still load).
+- `texts`: `conf`, `polygons`, a `box` (`center`, `size`, `angle` in degrees,
   clockwise), the OCR `text` (`null` until read), its `text_conf` (mean
   token probability, 1.0 once edited or confirmed, `null` when not read), its
   `translation` (`null` until translated) and a `source`.
-  - `"model"`: detected; `polygon` is the segmentation mask, and the box is
+  - `"model"`: detected; `polygons` is the segmentation mask, and the box is
     fitted to it (rotated when the text is clearly tilted: 5° to 45°,
     elongated, tighter than a straight box).
-  - `"user"`: drawn or edited; the mask is dropped, `polygon` is the 4
+  - `"user"`: drawn or edited; the mask is dropped, `polygons` is the 4
     corners of the box and `conf` is 1.0.
 
-The page shows every region's `polygon`; selecting a text shows its box
+The page shows every region's `polygons`; selecting a text shows its box
 (thin outline + handles), which is what you edit and what OCR reads.
 
 ## Layout
@@ -201,14 +209,15 @@ komapress/
 ├── config.py            paths and model options
 ├── core/
 │   ├── box.py           rotated text box + its fit to a detected mask
-│   ├── clean.py         text removal: surface fill or Telea
+│   ├── clean.py         text removal: bubble fill or LaMa
 │   ├── chapter.py       Region / TextRegion / Page / Chapter + JSON save / load
 │   ├── texts_csv.py     chapter texts to / translations from .csv
 │   └── order.py         reading order of the texts (X-Y cut)
 ├── ai/                  model wrappers (arrays in, plain results out)
 │   ├── detector.py      YOLO11-seg
 │   ├── ocr.py           MangaOCR
-│   └── translator.py    Sugoi v4 (JA -> EN)
+│   ├── translator.py    Sugoi v4 (JA -> EN)
+│   └── inpainter.py     LaMa
 ├── pipeline/            steps over pages (run in the background by the GUI)
 │   ├── clean.py
 │   ├── detection.py

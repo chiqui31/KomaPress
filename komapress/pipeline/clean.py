@@ -1,5 +1,5 @@
 """Text removal over pages (run by the GUI in a background thread, like the
-other steps; it needs no model).
+other steps; the model is LaMa, see ai/inpainter.py).
 
 Each page gets a transparent patch covering its texts (see core/clean.py),
 kept as PNG bytes in `Page.cleaned` (assigned once the page is done: a failed
@@ -15,21 +15,29 @@ from typing import Callable, Sequence
 
 import cv2
 
+from komapress import config
+from komapress.ai.inpainter import Lama
 from komapress.core.chapter import Page
 from komapress.core.clean import clean_page
 
 log = logging.getLogger("komapress")
 
 
+def load_inpainter() -> Lama:
+    started = time.perf_counter()
+    lama = Lama(config.LAMA_PATH)
+    log.info("Inpainting model loaded in %.1fs", time.perf_counter() - started)
+    return lama
+
+
 def clean_pages(
-    _model: None,
+    lama: Lama,
     pages: Sequence[Page],
     on_page_done: Callable[[int], None] | None = None,
     should_stop: Callable[[], bool] | None = None,
 ) -> list[Page]:
-    """Clean `pages` one by one (same signature as `detect_pages`: `_model`
-    is unused). A failing page is logged and skipped. Returns the pages that
-    failed."""
+    """Clean `pages` one by one (same signature as `detect_pages`). A failing
+    page is logged and skipped. Returns the pages that failed."""
     failed: list[Page] = []
     started = time.perf_counter()
     for i, page in enumerate(pages):
@@ -37,7 +45,7 @@ def clean_pages(
             log.warning("Canceled after %d/%d page(s)", i, len(pages))
             break
         try:
-            patch = clean_page(page.load_image(), page)
+            patch = clean_page(page.load_image(), page, lama)
             ok, png = cv2.imencode(".png", cv2.cvtColor(patch, cv2.COLOR_RGBA2BGRA))
             if not ok:
                 raise ValueError("PNG encoding failed")
