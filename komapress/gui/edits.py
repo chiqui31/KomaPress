@@ -5,15 +5,17 @@ redraws that page (switching to it if another page is displayed) and selects
 the given region. `StepRun` records a whole detection / OCR / order run.
 
 Only texts are edited: a new one is read last, a deleted one comes back at
-its place in the reading order, `MoveText` changes its place, `EditText` its
-text (typed or confirmed: checked by the user). A changed text loses its
-translation. `EditTranslation` sets the translation (typed by the user).
+its place in the reading order, `MoveText` changes its place, `ChangeMask`
+its mask (brush), `MergeTexts` makes one text of several, `EditText` its text (typed or confirmed: checked by the
+user). A changed text loses its translation. `EditTranslation` sets the
+translation (typed by the user).
 """
 
 from __future__ import annotations
 
 from typing import Any, Callable
 
+import numpy as np
 from PySide6.QtGui import QUndoCommand
 
 from komapress.core.box import Box
@@ -102,6 +104,65 @@ class ChangeRegion(EditCommand):
 
     def undo(self) -> None:
         self._apply(self.old)
+
+
+class ChangeMask(EditCommand):
+    """New mask (polygons) for a text region, painted with the brush. Its box,
+    OCR text and translation stay: the mask is what Clean removes, the box
+    what OCR reads."""
+
+    def __init__(self, on_done: OnDone, page: Page, region: TextRegion, text: str,
+                 polygons: list) -> None:
+        super().__init__(on_done, page, text)
+        self.region = region
+        self.old, self.new = region.polygons, polygons
+
+    def _apply(self, polygons: list) -> None:
+        self.region.polygons = polygons
+        self.on_done(self.page, self.region)
+
+    def redo(self) -> None:
+        self._apply(self.new)
+
+    def undo(self) -> None:
+        self._apply(self.old)
+
+
+class MergeTexts(EditCommand):
+    """One text made of several (e.g. the columns of one sentence, detected
+    apart): every mask part, a box fitted around them all, the place of the
+    first one in the reading order, their OCR texts joined in that order (None
+    if one is not read), no translation (undo brings them all back).
+    "model" if all were detected, else "user"; confidence: the lowest."""
+
+    def __init__(self, on_done: OnDone, page: Page, regions: list[TextRegion]) -> None:
+        super().__init__(on_done, page, f"merge {len(regions)} texts")
+        self.old = list(page.texts)
+        parts = [r for r in self.old if r in regions]  # reading order
+        polygons = sorted((p for r in parts for p in r.polygons), key=_area, reverse=True)
+        read = all(r.text is not None for r in parts)
+        self.merged = TextRegion(
+            "text", min(r.conf for r in parts), polygons, Box.fit(np.concatenate(polygons)),
+            "model" if all(r.source == "model" for r in parts) else "user",
+            "".join(r.text for r in parts) if read else None,
+            min(r.text_conf if r.text_conf is not None else 0.0 for r in parts) if read else None,
+        )
+        index = self.old.index(parts[0])
+        self.new = [r for r in self.old if r not in parts]
+        self.new.insert(index, self.merged)
+
+    def redo(self) -> None:
+        self.page.texts[:] = self.new
+        self.on_done(self.page, self.merged)
+
+    def undo(self) -> None:
+        self.page.texts[:] = self.old
+        self.on_done(self.page, None)
+
+
+def _area(polygon: np.ndarray) -> float:
+    x, y = polygon[:, 0], polygon[:, 1]
+    return abs(float(np.dot(x, np.roll(y, 1)) - np.dot(y, np.roll(x, 1)))) / 2
 
 
 class EditText(EditCommand):

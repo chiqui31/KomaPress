@@ -30,6 +30,13 @@ may switch to the page the edit belongs to. An edited region becomes a "user"
 region. Unsaved edits are signalled on the Save button and in the title (*),
 and offered to be saved before opening another chapter or closing.
 Moving, resizing or rotating a box clears its OCR text and drops its mask.
+Shift + click selects several texts: Merge (M) makes one text of them (e.g.
+the columns of one sentence detected apart), so it is translated and
+typeset as a whole.
+The Brush (B) paints the selected text's mask instead (what Clean removes,
+e.g. a glyph or furigana YOLO cut off): drag adds, right drag / Alt + drag
+erases, [ and ] change its size; its box, text and translation stay. Run
+Clean again to see the result.
 Editing a text (double-click its row; confirming it unchanged counts) marks
 it checked. A doubtful text (read below OCR_FLAG_CONF, not checked yet) has a
 red row and a filled box.
@@ -60,7 +67,7 @@ from PySide6.QtGui import QColor, QFont, QFontMetrics, QKeySequence, QShortcut, 
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QListWidget,
     QInputDialog, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QStyle,
-    QToolButton, QVBoxLayout, QWidget,
+    QSpinBox, QToolButton, QVBoxLayout, QWidget,
 )
 
 from komapress import config
@@ -69,7 +76,8 @@ from komapress.core.chapter import Chapter, Page, Region, TextRegion
 from komapress.core.texts_csv import export_csv, import_csv
 from komapress.gui.canvas import KINDS, PageCanvas, to_pixmap
 from komapress.gui.edits import (
-    AddText, Change, ChangeRegion, DeleteText, EditCommand, EditText, EditTranslation, MoveText, StepRun,
+    AddText, Change, ChangeMask, ChangeRegion, DeleteText, EditCommand, EditText, EditTranslation, MergeTexts,
+    MoveText, StepRun,
 )
 from komapress.gui.worker import Job, PageWorker
 from komapress.pipeline.clean import clean_pages, load_inpainter
@@ -97,7 +105,12 @@ EDIT_KIND = "text"           # the only kind that can be drawn / edited (boxes o
 VISIBLE_KINDS = {"text"}     # kinds shown when the app opens
 EDIT_HINT = ("Drag: new text box. Click a text box: select it, drag it to move it, "
              "its handles to resize it, the round handle to rotate it (Shift: 15° steps). "
-             "Pan: middle button or Space + drag.")
+             "Shift + click: select several texts, then Merge (M). "
+             "Pan: middle button or Space + drag. "
+             "Brush (B): drag paints the selected text's mask, right drag erases, "
+             "[ ] size, Ctrl + click selects another text.")
+BRUSH_SIZES = (2, 400, 24)  # brush diameter, page pixels: min, max, default
+BRUSH_STEP = 1.25           # [ and ] scale the brush by this
 SAVE_DIRTY_STYLE = "QPushButton { font-weight: bold; color: #c62828; }"
 NO_TEXT_COLOR = QColor(150, 150, 150)  # text list: box not read yet
 TRANSLATION_INDENT = "      "            # text list: translation line below the text
@@ -152,6 +165,7 @@ class MainWindow(QMainWindow):
         self.view.region_moved.connect(self.on_region_moved)
         self.view.region_resized.connect(self.on_region_resized)
         self.view.region_rotated.connect(self.on_region_rotated)
+        self.view.mask_painted.connect(self.on_mask_painted)
 
         self.splitter = QSplitter()
         self.splitter.addWidget(self._build_left_panel())
@@ -169,6 +183,10 @@ class MainWindow(QMainWindow):
             (Qt.Key.Key_Home, lambda: self.go_to(0)), (Qt.Key.Key_End, lambda: self.go_to(-1)),
             (Qt.Key.Key_F, self.view.fit),
             (Qt.Key.Key_Delete, self.delete_selected),
+            (Qt.Key.Key_M, self.merge_selected),
+            (Qt.Key.Key_B, lambda: self.brush_button.isEnabled() and self.brush_button.toggle()),
+            (Qt.Key.Key_BracketLeft, lambda: self.scale_brush(1 / BRUSH_STEP)),
+            (Qt.Key.Key_BracketRight, lambda: self.scale_brush(BRUSH_STEP)),
             (QKeySequence.StandardKey.Undo, self.undo),
             ("Ctrl+Y", self.redo), ("Ctrl+Shift+Z", self.redo),
             ("Ctrl+Q", self.close),  # StandardKey.Quit is empty on Windows
@@ -241,9 +259,26 @@ class MainWindow(QMainWindow):
         self.redo_button = QPushButton("Redo")
         self.redo_button.setToolTip("Redo (Ctrl+Y)")
         self.redo_button.clicked.connect(self.redo)
-        self.delete_button = QPushButton("Delete text box")
+        self.delete_button = QPushButton("Delete")
         self.delete_button.setToolTip("Delete the selected text box (Delete)")
         self.delete_button.clicked.connect(self.delete_selected)
+        self.merge_button = QPushButton("Merge texts")
+        self.merge_button.setToolTip("Make one text of the selected ones (Shift + click to select several) (M)")
+        self.merge_button.clicked.connect(self.merge_selected)
+        self.brush_button = QPushButton("Brush")
+        self.brush_button.setCheckable(True)
+        self.brush_button.setToolTip("Paint the selected text's mask: drag adds, right drag erases (B)")
+        self.brush_button.toggled.connect(self.view.set_brush)
+        self.brush_size = QSpinBox()
+        self.brush_size.setRange(*BRUSH_SIZES[:2])
+        self.brush_size.setValue(BRUSH_SIZES[2])
+        self.brush_size.setSuffix(" px")
+        self.brush_size.setToolTip("Brush diameter, page pixels ([ and ])")
+        self.brush_size.valueChanged.connect(lambda size: self.view.set_brush_radius(size / 2))
+        self.view.set_brush_radius(BRUSH_SIZES[2] / 2)
+        brush_row = QHBoxLayout()
+        brush_row.addWidget(self.brush_button)
+        brush_row.addWidget(self.brush_size)
         hint = QLabel(EDIT_HINT)
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #707070;")
@@ -274,7 +309,11 @@ class MainWindow(QMainWindow):
         layout.addSpacing(12)
         layout.addWidget(QLabel("Edit text boxes"))
         layout.addLayout(undo_row)
-        layout.addWidget(self.delete_button)
+        delete_row = QHBoxLayout()
+        delete_row.addWidget(self.delete_button)
+        delete_row.addWidget(self.merge_button)
+        layout.addLayout(delete_row)
+        layout.addLayout(brush_row)
         layout.addWidget(hint)
         layout.addSpacing(12)
         layout.addWidget(QLabel("Pages"))
@@ -643,6 +682,22 @@ class MainWindow(QMainWindow):
     def on_region_rotated(self, region: TextRegion, angle: float) -> None:
         self._change_box(region, "rotate", region.box.rotated(angle))
 
+    def on_mask_painted(self, region: TextRegion, polygons: list, erased: bool) -> None:
+        page = self.current_page
+        if not polygons:  # nothing left: keep the mask (deleting is another edit)
+            log.warning("The brush cannot erase a whole mask: delete the text box instead")
+            self.page_edited(page, region)
+            return
+        self._push(ChangeMask(self.page_edited, page, region, "erase mask" if erased else "paint mask",
+                              polygons))
+
+    def scale_brush(self, factor: float) -> None:
+        if not self.brush_size.isEnabled():  # a step is running
+            return
+        size = self.brush_size.value()
+        new = round(size * factor)
+        self.brush_size.setValue(new if new != size else size + (1 if factor > 1 else -1))
+
     def on_selection_changed(self, region: Region | None) -> None:
         self.update_buttons()
         row = self.text_rows.index(region) if region in self.text_rows else -1
@@ -730,6 +785,11 @@ class MainWindow(QMainWindow):
         if region is not None:
             self._push(DeleteText(self.page_edited, self.current_page, region))
 
+    def merge_selected(self) -> None:
+        regions = self.view.selection
+        if len(regions) >= 2:
+            self._push(MergeTexts(self.page_edited, self.current_page, regions))
+
     def undo(self) -> None:
         if not self.busy:
             self.undo_stack.undo()
@@ -761,6 +821,9 @@ class MainWindow(QMainWindow):
         self.undo_button.setEnabled(idle and self.undo_stack.canUndo())
         self.redo_button.setEnabled(idle and self.undo_stack.canRedo())
         self.delete_button.setEnabled(idle and self.view.selected is not None)
+        self.merge_button.setEnabled(idle and len(self.view.selection) >= 2)
+        self.brush_button.setEnabled(idle)
+        self.brush_size.setEnabled(idle)
         self.text_list.setDragEnabled(idle)
         self.view.set_editable(idle)
 

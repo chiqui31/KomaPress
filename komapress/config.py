@@ -8,7 +8,7 @@ MODELS_DIR = ROOT_DIR / "models"
 YOLO_SEG_PATH = MODELS_DIR / "yolo11s-seg.onnx"
 OCR_DIR = MODELS_DIR / "manga-ocr-onnx"   # encoder_model.onnx, decoder_model.onnx, vocab.txt
 SUGOI_DIR = MODELS_DIR / "sugoi-v4-ja-en-ctranslate2"   # CTranslate2 model + SentencePiece models
-LAMA_PATH = MODELS_DIR / "lama-manga.onnx"   # manga LaMa, fixed or dynamic size (ai/inpainter.py)
+LAMA_PATH = MODELS_DIR / "LaMa-Large-ONNX-FP32.onnx"   # manga LaMa, any image size (ai/inpainter.py)
 
 # Detection
 CONF_THRESHOLD = 0.45

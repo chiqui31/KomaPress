@@ -4,6 +4,3 @@ __pycache__/
 
 # ONNX models (graph + weights), downloaded separately (see README)
 models/
-
-# Results of main.py
-output/

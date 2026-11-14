@@ -42,7 +42,7 @@ models/
 │   ├── target_vocabulary.json
 │   ├── spm.ja.nopretok.model
 │   └── spm.en.nopretok.model
-└── lama-manga.onnx               cleaning (LaMa, manga weights)
+└── LaMa-Large-ONNX-FP32.onnx     cleaning (LaMa, manga weights)
 ```
 
 - Detection: YOLOv11 segmentation model from
@@ -50,7 +50,7 @@ models/
 - OCR: MangaOCR files from [https://huggingface.co/mayocream/manga-ocr-onnx](https://huggingface.co/mayocream/manga-ocr-onnx)
 - Translation: Sugoi v4 files from [https://huggingface.co/entai2965/sugoi-v4-ja-en-ctranslate2](https://huggingface.co/entai2965/sugoi-v4-ja-en-ctranslate2)
   (all files side by side in one folder)
-- Cleaning: `lama-manga.onnx` from [https://huggingface.co/mayocream/lama-manga-onnx](https://huggingface.co/mayocream/lama-manga-onnx)
+- Cleaning: `LaMa-Large-ONNX-FP32.onnx` from [https://huggingface.co/neavo/LaMa-Large-ONNX-FP32](https://huggingface.co/neavo/LaMa-Large-ONNX-FP32)
 
 ## Usage
 
@@ -113,13 +113,30 @@ default: tick them below the page.
 | Move | drag the selected box |
 | Resize | drag a handle of the selected box |
 | Rotate | drag the round handle above the selected box (`Shift`: 15° steps) |
-| Delete | `Delete` or *Delete text box* |
+| Delete | `Delete` or *Delete* |
+| Select several | `Shift` + click other text boxes (again: take one out) |
+| Merge | `M` or *Merge texts*, with several texts selected |
+| Paint the mask | *Brush* (`B`), then drag on the selected text (see below) |
 | Reorder | drag a row of the text list |
 | Edit / confirm text | double-click a text in the text list |
 | Edit translation | double-click a translation (the line below its text) |
 | Undo / redo | `Ctrl+Z` / `Ctrl+Y` |
 | Pan | middle button drag, or `Space` + drag |
 | Save | `Ctrl+S` (*Save \** in red means unsaved edits) |
+
+*Merge texts* makes one text of the selected ones, e.g. the columns of one
+sentence detected apart, so that it is translated (and typeset) as a whole:
+it keeps every mask part, its box is fitted around them all, it takes the
+reading-order place of the first one, and their OCR texts are joined in
+reading order (its translation is cleared).
+
+The *Brush* paints the mask of the selected text (what *Clean* removes)
+without touching its box, text or translation: drag adds to the mask, right
+drag (or `Alt` + drag) erases from it, `[` / `]` or the size box next to the
+button change its diameter (page pixels), `Ctrl` + click selects another
+text. Use it for what the detection left out (a glyph cut off, furigana)
+or took in too much; then run *Clean* again. Moving, resizing or rotating the
+box afterwards drops the painted mask, like a detected one.
 
 Running detection again on a page replaces all its regions, hand-made ones
 included (undo the run to get them back).
@@ -192,8 +209,8 @@ cleaned.
   clockwise), the OCR `text` (`null` until read), its `text_conf` (mean
   token probability, 1.0 once edited or confirmed, `null` when not read), its
   `translation` (`null` until translated) and a `source`.
-  - `"model"`: detected; `polygons` is the segmentation mask, and the box is
-    fitted to it (rotated when the text is clearly tilted: 5° to 45°,
+  - `"model"`: detected; `polygons` is the segmentation mask (possibly
+    painted with the brush), and the box is fitted to the detected mask (rotated when the text is clearly tilted: 5° to 45°,
     elongated, tighter than a straight box).
   - `"user"`: drawn or edited; the mask is dropped, `polygons` is the 4
     corners of the box and `conf` is 1.0.
@@ -209,6 +226,7 @@ komapress/
 ├── config.py            paths and model options
 ├── core/
 │   ├── box.py           rotated text box + its fit to a detected mask
+│   ├── brush.py         brush strokes into a mask's polygons
 │   ├── clean.py         text removal: bubble fill or LaMa
 │   ├── chapter.py       Region / TextRegion / Page / Chapter + JSON save / load
 │   ├── texts_csv.py     chapter texts to / translations from .csv
