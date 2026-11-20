@@ -92,6 +92,22 @@ class Box:
         (x1, y1), (x2, y2) = corners.min(axis=0), corners.max(axis=0)
         return float(x1), float(y1), float(x2), float(y2)
 
+    def extended(self, points: np.ndarray) -> Box:
+        """Box grown, at the same angle, to hold `points` (N, 2); itself when
+        it already does (within half a pixel)."""
+        a = math.radians(self.angle)
+        rotation = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]])
+        local = (points.astype(np.float64) - (self.cx, self.cy)) @ rotation  # along the box's sides
+        half = np.array([self.w / 2, self.h / 2])
+        low, high = local.min(axis=0), local.max(axis=0)
+        low = np.where(low < -half - 0.5, low, -half)
+        high = np.where(high > half + 0.5, high, half)
+        if (low == -half).all() and (high == half).all():
+            return self
+        cx, cy = rotation @ ((low + high) / 2) + (self.cx, self.cy)
+        w, h = high - low
+        return Box(float(cx), float(cy), float(w), float(h), self.angle)
+
     def translated(self, dx: float, dy: float) -> Box:
         return Box(self.cx + dx, self.cy + dy, self.w, self.h, self.angle)
 

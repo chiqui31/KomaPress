@@ -107,18 +107,18 @@ class ChangeRegion(EditCommand):
 
 
 class ChangeMask(EditCommand):
-    """New mask (polygons) for a text region, painted with the brush. Its box,
-    OCR text and translation stay: the mask is what Clean removes, the box
-    what OCR reads."""
+    """New mask (polygons) for a text region, painted with the brush or grown /
+    shrunk. `box`: its box, grown to hold what was added to the mask, so that
+    OCR reads it too. The text and its translation stay until it is read again."""
 
     def __init__(self, on_done: OnDone, page: Page, region: TextRegion, text: str,
-                 polygons: list) -> None:
+                 polygons: list, box: Box) -> None:
         super().__init__(on_done, page, text)
         self.region = region
-        self.old, self.new = region.polygons, polygons
+        self.old, self.new = (region.polygons, region.box), (polygons, box)
 
-    def _apply(self, polygons: list) -> None:
-        self.region.polygons = polygons
+    def _apply(self, shape: tuple[list, Box]) -> None:
+        self.region.polygons, self.region.box = shape
         self.on_done(self.page, self.region)
 
     def redo(self) -> None:

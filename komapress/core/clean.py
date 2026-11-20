@@ -37,6 +37,16 @@ neighbouring text is copied back), only the group's own pixels are written.
 Groups are redrawn one after the other on the page as cleaned so far.
 Sizes in pixels are given for a page short side of REF_SIDE and scaled with
 the page, except GROW.
+
+[Gray snap]
+LaMa may tint what it redraws on black-and-white art. A pixel is colored
+when its chroma (largest minus smallest channel) is above COLOR_CHROMA: JPEG
+noise on gray pages stays below it (at most 9 for 99.9% of the pixels of
+125 gray test pages, a single pixel above 12). A LaMa window with no colored pixel
+in what the model sees (COLOR_SHARE at most, for stray ones) gets its
+redrawn pixels as gray (Rec. 601 luma). Decided per window, not per page: on
+a gray page with color art (a title page), a text near the color keeps
+LaMa's colors.
 """
 
 from __future__ import annotations
@@ -61,6 +71,8 @@ STRUCTURE_NEAR = 6     # mask pixels this close to a far ring pixel: LaMa
 GROUP_GAP = 24         # LaMa: masks closer than this are redrawn together
 CONTEXT_RATIO = 0.35   # LaMa: window margin, share of the group's long side
 CONTEXT_MIN = 64       # LaMa: smallest window margin
+COLOR_CHROMA = 12      # gray snap: a pixel above this chroma is colored (0-255)
+COLOR_SHARE = 0.001    # gray snap: share of colored pixels a gray window may hold
 
 
 def clean_page(image: np.ndarray, page: Page, lama: Lama) -> np.ndarray:
@@ -168,5 +180,17 @@ def _inpaint(out: np.ndarray, pending: np.ndarray, lama: Lama, s: float) -> None
         if not own.any():
             continue
         redrawn = lama.inpaint(out[window], pending[window])
+        if _is_gray(out[window], pending[window]):
+            luma = cv2.cvtColor(redrawn, cv2.COLOR_RGB2GRAY)
+            redrawn = np.repeat(luma[..., None], 3, axis=2)
         out[window][own] = redrawn[own]
         pending[window][own] = 0
+
+
+def _is_gray(image: np.ndarray, hidden: np.ndarray) -> bool:
+    """True if the pixels of `image` (RGB) not `hidden` are gray (see [Gray snap])."""
+    visible = image[hidden == 0]
+    if not len(visible):
+        return False
+    chroma = visible.max(axis=1).astype(np.int16) - visible.min(axis=1)
+    return float(np.mean(chroma > COLOR_CHROMA)) <= COLOR_SHARE

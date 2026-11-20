@@ -2,9 +2,20 @@
 background thread).
 
 [Texts]
-Only texts read and holding Japanese (kana or kanji: JAPANESE) are
-translated, each on its own (see ai/translator.py); the others keep their
-translation as it is. A translated text replaces its previous translation.
+Texts holding Japanese (kana or kanji: JAPANESE) are translated by the
+model, each on its own (see ai/translator.py). A text read without any
+(punctuation, digits, symbols, latin letters: '!!', '...', '31', 'OK') is
+not sent to the model, which can make up words for it: it is its own
+translation, in English punctuation (see `english_punctuation`). Unread
+texts keep their translation as it is. A translated text replaces its
+previous translation.
+
+[English punctuation]
+Applied to the model's translations too: a run of '!' ended by '?' is
+reversed, '?' first, left to right ('!?' -> '?!', '!!?' -> '?!!', '!?!?' ->
+'?!?!', '!?!' -> '?!!'); Japanese brackets
+and signs left by the OCR become their English forms (「」『』 -> quotes,
+'・' -> '.', '、' -> ',', '。' -> '.'). The long vowel mark ー is left as read.
 
 [Pages]
 One model call per page (its texts sorted by length inside the call). A page
@@ -26,7 +37,15 @@ from komapress.core.chapter import Page
 
 log = logging.getLogger("komapress")
 
-JAPANESE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff66-\uff9f]")  # kana, kanji
+# kana and kanji, not the long vowel mark and middle dot (ー ・), also used as signs
+JAPANESE = re.compile(r"[\u3041-\u30fa\u30fd-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff66-\uff9f]")
+BANG_QUESTION = re.compile(r"(!+)\?")  # a run of '!' ended by '?'
+SIGNS = str.maketrans({"「": "\"", "」": "\"", "『": "\"", "』": "\"", "・": ".", "、": ",", "。": "."})
+
+
+def english_punctuation(text: str) -> str:
+    """See [English punctuation]."""
+    return BANG_QUESTION.sub(lambda m: "?" + m.group(1), text).translate(SIGNS)
 
 
 def load_translator() -> SugoiTranslator:
@@ -53,16 +72,21 @@ def translate_pages(
             log.warning("Canceled after %d/%d page(s)", i, len(pages))
             break
         texts = [t for t in page.texts if t.text and JAPANESE.search(t.text)]
+        kept = [t for t in page.texts if t.text and not JAPANESE.search(t.text)]
         try:
-            translations = translator.translate_batch([t.text for t in texts])
+            translations = [english_punctuation(tr) for tr in
+                            translator.translate_batch([t.text for t in texts])]
         except Exception as exc:
             log.error("[%d/%d] %s: failed -- %s", i + 1, len(pages), page.filename, exc)
             failed.append(page)
         else:
             for t, translation in zip(texts, translations):
                 t.translation = translation  # all at once, at the end
+            for t in kept:
+                t.translation = english_punctuation(t.text)
             n_texts += len(texts)
-            log.info("[%d/%d] %s: %d text(s) translated", i + 1, len(pages), page.filename, len(texts))
+            log.info("[%d/%d] %s: %d text(s) translated, %d kept as read", i + 1, len(pages),
+                     page.filename, len(texts), len(kept))
         if on_page_done is not None:
             on_page_done(i)
     log.info("Translation done: %d text(s), %.1fs", n_texts, time.perf_counter() - started)

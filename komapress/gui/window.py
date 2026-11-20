@@ -35,8 +35,15 @@ the columns of one sentence detected apart), so it is translated and
 typeset as a whole.
 The Brush (B) paints the selected text's mask instead (what Clean removes,
 e.g. a glyph or furigana YOLO cut off): drag adds, right drag / Alt + drag
-erases, [ and ] change its size; its box, text and translation stay. Run
-Clean again to see the result.
+erases, [ and ] change its size. Its box grows to hold what is added, so OCR
+reads it too (it never shrinks); its text and translation stay. Read it again
+(right click) or run Clean again to see the result.
+Right click on a text (its box or its row) opens its menu:
+- Read as vertical columns / horizontal lines: OCR of this text only, a few
+  lines at a time, already read or not (for a dense text OCR gets lost in).
+  Runs in the background like a step, and is one undo step.
+- Grow / Shrink mask by 1 px: the outline of its mask, all around. The menu
+  stays open to repeat it; each click is an undo step.
 Editing a text (double-click its row; confirming it unchanged counts) marks
 it checked. A doubtful text (read below OCR_FLAG_CONF, not checked yet) has a
 red row and a filled box.
@@ -62,15 +69,17 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import QEvent, QModelIndex, QObject, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
+import numpy as np
+from PySide6.QtCore import QEvent, QModelIndex, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QKeySequence, QShortcut, QUndoStack
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QListWidget,
-    QInputDialog, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QStyle,
-    QSpinBox, QToolButton, QVBoxLayout, QWidget,
+    QInputDialog, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QStyle,
+    QSpinBox, QToolButton, QVBoxLayout, QWidget, QWidgetAction,
 )
 
 from komapress import config
+from komapress.core import brush
 from komapress.core.box import Box
 from komapress.core.chapter import Chapter, Page, Region, TextRegion
 from komapress.core.texts_csv import export_csv, import_csv
@@ -82,7 +91,7 @@ from komapress.gui.edits import (
 from komapress.gui.worker import Job, PageWorker
 from komapress.pipeline.clean import clean_pages, load_inpainter
 from komapress.pipeline.detection import detect_pages, load_detector
-from komapress.pipeline.ocr import load_ocr, ocr_pages
+from komapress.pipeline.ocr import load_ocr, ocr_pages, read_text
 from komapress.pipeline.order import order_pages
 from komapress.pipeline.translate import load_translator, translate_pages
 
@@ -106,6 +115,7 @@ VISIBLE_KINDS = {"text"}     # kinds shown when the app opens
 EDIT_HINT = ("Drag: new text box. Click a text box: select it, drag it to move it, "
              "its handles to resize it, the round handle to rotate it (Shift: 15° steps). "
              "Shift + click: select several texts, then Merge (M). "
+             "Right click: read this text only, as columns or lines; grow or shrink its mask. "
              "Pan: middle button or Space + drag. "
              "Brush (B): drag paints the selected text's mask, right drag erases, "
              "[ ] size, Ctrl + click selects another text.")
@@ -113,6 +123,8 @@ BRUSH_SIZES = (2, 400, 24)  # brush diameter, page pixels: min, max, default
 BRUSH_STEP = 1.25           # [ and ] scale the brush by this
 SAVE_DIRTY_STYLE = "QPushButton { font-weight: bold; color: #c62828; }"
 NO_TEXT_COLOR = QColor(150, 150, 150)  # text list: box not read yet
+MENU_BUTTON_STYLE = ("QPushButton { text-align: left; border: none; padding: 5px 24px; }"
+                     "QPushButton:hover { background: palette(highlight); color: palette(highlighted-text); }")
 TRANSLATION_INDENT = "      "            # text list: translation line below the text
 DOUBT_COLOR = QColor(255, 210, 210)    # text list: background of a doubtful text
 
@@ -151,6 +163,7 @@ class MainWindow(QMainWindow):
         self.n_done = 0
         self.before_run: list[tuple[Page, object, str, Any]] = []  # values a run may change
         self.text_rows: list[TextRegion] = []  # text list row -> text region
+        self.reading: TextRegion | None = None  # text being read alone (right click)
 
         self.undo_stack = QUndoStack(self)
         # Bound methods, not lambdas: Qt drops these connections when the window
@@ -166,6 +179,7 @@ class MainWindow(QMainWindow):
         self.view.region_resized.connect(self.on_region_resized)
         self.view.region_rotated.connect(self.on_region_rotated)
         self.view.mask_painted.connect(self.on_mask_painted)
+        self.view.menu_requested.connect(self.show_text_menu)
 
         self.splitter = QSplitter()
         self.splitter.addWidget(self._build_left_panel())
@@ -331,8 +345,11 @@ class MainWindow(QMainWindow):
         self.double_click_pos = QPointF()
         self.text_list.setToolTip("Reading order, translation below each text: drag a row to move "
                                   "the text, double-click the text to edit (or confirm) it, "
-                                  "double-click the translation to edit it")
+                                  "double-click the translation to edit it, "
+                                  "right-click to read it alone or to grow / shrink its mask")
         self.text_list.model().rowsMoved.connect(self.on_text_rows_moved)
+        self.text_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.text_list.customContextMenuRequested.connect(self.on_text_list_menu)
         texts = QWidget()
         texts_layout = QVBoxLayout(texts)
         texts_layout.setContentsMargins(0, 0, 0, 0)
@@ -688,8 +705,12 @@ class MainWindow(QMainWindow):
             log.warning("The brush cannot erase a whole mask: delete the text box instead")
             self.page_edited(page, region)
             return
-        self._push(ChangeMask(self.page_edited, page, region, "erase mask" if erased else "paint mask",
-                              polygons))
+        self._change_mask(region, "erase mask" if erased else "paint mask", polygons, added=not erased)
+
+    def _change_mask(self, region: TextRegion, action: str, polygons: list, added: bool) -> None:
+        """New mask; when something was added to it, the box grows to hold it."""
+        box = region.box.extended(np.concatenate(polygons)) if added else region.box
+        self._push(ChangeMask(self.page_edited, self.current_page, region, action, polygons, box))
 
     def scale_brush(self, factor: float) -> None:
         if not self.brush_size.isEnabled():  # a step is running
@@ -741,6 +762,41 @@ class MainWindow(QMainWindow):
         if 0 <= row < len(self.text_rows):
             self.kind_boxes[EDIT_KIND].setChecked(True)  # hidden boxes can't be selected
             self.view.select(self.text_rows[row])
+
+    def on_text_list_menu(self, pos: QPoint) -> None:
+        item = self.text_list.itemAt(pos)
+        if item is not None and not self.busy:
+            region = self.text_rows[self.text_list.row(item)]
+            self.view.select(region)
+            self.show_text_menu(region, self.text_list.viewport().mapToGlobal(pos))
+
+    def show_text_menu(self, region: TextRegion, pos: QPoint) -> None:
+        menu = QMenu(self)
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        menu.addAction("Read as vertical columns", lambda: self.start_reading(region, vertical=True))
+        menu.addAction("Read as horizontal lines", lambda: self.start_reading(region, vertical=False))
+        menu.addSeparator()
+        for label, pixels in (("Grow mask by 1 px", 1), ("Shrink mask by 1 px", -1)):
+            # A button, not an action: clicking it leaves the menu open, to repeat it
+            action = QWidgetAction(menu)
+            button = QPushButton(label)
+            button.setFlat(True)
+            button.setStyleSheet(MENU_BUTTON_STYLE)
+            button.clicked.connect(lambda _checked, px=pixels: self.grow_mask(region, px))
+            action.setDefaultWidget(button)
+            menu.addAction(action)
+        menu.popup(pos)
+
+    def grow_mask(self, region: TextRegion, pixels: int) -> None:
+        """Move the outline of a text's mask outwards (inwards: negative)."""
+        page = self.current_page
+        if self.busy or page is None or region not in page.texts:
+            return
+        polygons = brush.grow(region.polygons, pixels, (page.height, page.width))
+        if not polygons:
+            log.warning("The mask is too thin to shrink further")
+            return
+        self._change_mask(region, "grow mask" if pixels > 0 else "shrink mask", polygons, added=pixels > 0)
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:
         if obj is self.text_list.viewport() and event.type() == QEvent.Type.MouseButtonDblClick:
@@ -854,6 +910,25 @@ class MainWindow(QMainWindow):
                                   for attr in ("text", "text_conf", "translation")]
         self._start_step("OCR", load_ocr, ocr_pages, snapshot)
 
+    def start_reading(self, region: TextRegion, vertical: bool) -> None:
+        """Read one text alone by groups of lines, with the OCR step's model."""
+        page = self.current_page
+        if self.busy or page is None or region not in page.texts:
+            return
+
+        def job(ocr: Any, pages: Any, on_page_done: Callable[[int], None], _should_stop: Any) -> None:
+            try:
+                read_text(ocr, page, region, vertical)
+            except Exception as exc:  # unreadable image, model failure
+                log.error("Could not read the text: %s", exc)
+            on_page_done(0)
+
+        snapshot = lambda _pages: [(page, region, attr, getattr(region, attr))
+                                   for attr in ("text", "text_conf", "translation")]
+        self.reading = region
+        self._start_step("reading", load_ocr, job, snapshot, model="OCR",
+                         targets=[(self.page_list.currentRow(), page)])
+
     def start_order(self) -> None:
         # An order run replaces the text list of each page
         snapshot = lambda pages: [(p, p, "texts", p.texts) for p in pages]
@@ -875,11 +950,15 @@ class MainWindow(QMainWindow):
         load: Callable[[], Any] | None,
         job: Job,
         snapshot: Callable[[list[Page]], list[tuple[Page, object, str, Any]]],
+        model: str | None = None,
+        targets: list[tuple[int, Page]] | None = None,
     ) -> None:
         """Run `job` on the targeted pages in the background (`load`: its
         model, None if it needs none). `snapshot` lists the values the run may
-        change, so that the run can be undone."""
-        targets = self._targets()
+        change, so that the run can be undone. `model`: the step whose model
+        it shares; `targets`: other pages than the chosen scope."""
+        if targets is None:
+            targets = self._targets()
         if self.busy or not targets:
             return
         self.before_run = snapshot([page for _, page in targets])
@@ -889,7 +968,7 @@ class MainWindow(QMainWindow):
         self.cancel_button.setEnabled(True)
         self.progress_row.show()
 
-        loader = self._model_loader(name, load) if load is not None else lambda: None
+        loader = self._model_loader(model or name, load) if load is not None else lambda: None
         self.worker = PageWorker(name, loader, job, targets)
         self.worker.page_done.connect(self.on_page_done)
         self.worker.finished.connect(self.on_step_finished)
@@ -900,7 +979,9 @@ class MainWindow(QMainWindow):
     def on_page_done(self, index: int) -> None:
         self.n_done += 1
         self.progress.setValue(self.n_done)
-        if index == self.page_list.currentRow():
+        if self.reading is not None:
+            self.pages_changed([self.chapter.pages[index]])  # keeps the zoom
+        elif index == self.page_list.currentRow():
             self.show_page(index)  # redraw with the new regions / texts
 
     def cancel_task(self) -> None:
@@ -930,6 +1011,9 @@ class MainWindow(QMainWindow):
             self.undo_stack.push(StepRun(self.pages_changed, f"{name} ({n_pages} page(s))", changes))
             log.info("%s changed %d page(s): not saved yet, Ctrl+Z undoes the whole run",
                      name[0].upper() + name[1:], n_pages)
+        region, self.reading = self.reading, None
+        if region is not None and self.current_page is not None and region in self.current_page.texts:
+            self.view.select(region)  # deselected while it ran
 
     def pages_changed(self, pages: list[Page]) -> None:
         """Redraw after undo / redo of a run (stays on the current page)."""

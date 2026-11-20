@@ -15,13 +15,16 @@
     Shift + click                 add a region to the selection, or take it out
                                   (`selection`: several texts to merge; drags
                                   and handles act on the first one only)
+    right click                   select the region and ask for its menu
+                                  (`menu_requested`)
     Escape                        deselect
 In brush mode (`set_brush`), the selected region's mask is painted instead:
     drag / click                  add to its mask (round brush, `brush_radius`)
     right drag / Alt + drag       erase from it
     click with nothing selected,  select the region under the cursor
     or Ctrl + click
-The brush is drawn as a circle under the cursor; boxes have no handles then.
+The brush is drawn as a circle under the cursor; the selected box is only
+outlined then (it grows with the mask).
 Hovering a region highlights it and shows its confidence (the color gives its
 kind), and for a read text its OCR confidence. A doubtful text (see
 core/chapter.py) is drawn filled.
@@ -57,7 +60,7 @@ import math
 from dataclasses import dataclass
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QTransform,
 )
@@ -204,6 +207,7 @@ class PageCanvas(QGraphicsView):
     region_resized = Signal(object, QRectF)       # region, new frame (angle unchanged)
     region_rotated = Signal(object, float)        # region, new angle
     mask_painted = Signal(object, object, bool)   # region, new polygons, erased
+    menu_requested = Signal(object, QPoint)       # region, screen position
 
     def __init__(self, editable_kinds: set[str] | None = None) -> None:
         super().__init__()
@@ -465,7 +469,18 @@ class PageCanvas(QGraphicsView):
     def drawForeground(self, painter: QPainter, rect: QRectF) -> None:
         """Selected box: thin outline, white square handles with the region's
         color, screen-sized, and a round rotation handle on a stem above the
-        top side. Brush mode: the brush circle under the cursor instead."""
+        top side. Brush mode: the outline alone, and the brush circle under the
+        cursor."""
+        if self.brush and self.selected is not None:
+            box, drag = self.selected.box, self.drag
+            if drag is not None and drag.mode == "paint" and drag.polygons and not drag.erase:
+                box = box.extended(np.concatenate(drag.polygons))
+            painter.save()
+            painter.resetTransform()
+            painter.setPen(QPen(self.items_by_region[self.selected].pen().color(), 1, Qt.PenStyle.DashLine))
+            painter.drawPolygon(QPolygonF([QPointF(self.mapFromScene(QPointF(float(x), float(y))))
+                                           for x, y in box.corners()]))
+            painter.restore()
         if self.brush and self.cursor is not None and self.editable:
             r = self.brush_radius * self.zoom
             painter.save()
@@ -533,6 +548,16 @@ class PageCanvas(QGraphicsView):
             self.drag = _Drag("draw", scene_pos, clicked)  # click = select `clicked`
         else:
             self._set_selected(None)
+
+    def contextMenuEvent(self, event) -> None:
+        """Right click on an editable region (brush mode: it erases instead)."""
+        if self.brush or not self.editable or self.drag is not None:
+            return
+        item = self._region_at(self.mapToScene(event.pos()), editable=True)
+        if item is not None:
+            region = self.regions[item]
+            self._set_selected(region)
+            self.menu_requested.emit(region, event.globalPos())
 
     def _brush_press(self, event, scene_pos: QPointF) -> None:
         """Brush mode: start a stroke on the selected region, or select one."""

@@ -1,14 +1,18 @@
-"""Brush edits of a region's mask (its polygons, see core/chapter.py).
+"""Edits of a region's mask (its polygons, see core/chapter.py): brush, grow.
 
 paint(polygons, stroke, radius, erase) -> the new polygons: the mask with a
 stroke of round dabs of `radius` along `stroke` (page pixels) added to it, or
 taken out of it when `erase`.
+grow(polygons, pixels, shape) -> the new polygons: the outline of every part
+moved outwards by `pixels` (inwards when negative), inside the page.
 
-The mask is drawn in a window around the polygons and the stroke, the stroke
-painted in, then its outline traced back into polygons, largest part first.
+The mask is drawn in a window around the polygons (and the stroke), edited,
+then its outline traced back into polygons, largest part first.
 Every part is kept, however small (the user drew it); holes are not (a mask
 is outer outlines only): erasing the middle of a part leaves it whole.
-Painting far from the mask adds a separate part.
+Painting far from the mask adds a separate part. Growing joins the parts that
+touch, shrinking drops the ones that vanish: one does not exactly undo the
+other.
 """
 
 from __future__ import annotations
@@ -40,7 +44,37 @@ def paint(polygons: list[np.ndarray], stroke: list[tuple[float, float]], radius:
     for p in dabs:  # round ends (and a single click)
         cv2.circle(mask, tuple(map(int, p)), r, value, -1)
 
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_TC89_L1)
+    return _trace(mask, origin, cv2.CHAIN_APPROX_TC89_L1)
+
+
+def grow(polygons: list[np.ndarray], pixels: int, shape: tuple[int, int]) -> list[np.ndarray]:
+    """New polygons, `pixels` larger on every side (negative: smaller), kept
+    inside the page (`shape`: height, width); [] when nothing is left."""
+    r = abs(pixels)
+    every = np.concatenate(polygons)
+    x1, y1 = np.floor(every.min(axis=0)).astype(int) - r - 2
+    x2, y2 = np.ceil(every.max(axis=0)).astype(int) + r + 3
+    origin = np.array([x1, y1], np.float32)
+
+    mask = np.zeros((y2 - y1, x2 - x1), np.uint8)
+    cv2.fillPoly(mask, [np.round(p - origin).astype(np.int32) for p in polygons], 1)
+    disk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+    if pixels > 0:
+        mask = cv2.dilate(mask, disk)
+        h, w = shape
+        mask[:max(0, -y1)] = 0
+        mask[:, :max(0, -x1)] = 0
+        mask[max(0, h - y1):] = 0
+        mask[:, max(0, w - x1):] = 0
+    else:
+        mask = cv2.erode(mask, disk)
+    # Exact outline: a simplified one would drift by about a pixel at each step
+    return _trace(mask, origin, cv2.CHAIN_APPROX_SIMPLE)
+
+
+def _trace(mask: np.ndarray, origin: np.ndarray, method: int) -> list[np.ndarray]:
+    """Outer outlines of the mask's parts, in page coordinates."""
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, method)
     parts = sorted((c for c in contours if len(c) >= 3 and cv2.contourArea(c) >= MIN_PART_PIXELS),
                    key=cv2.contourArea, reverse=True)
     return [c.reshape(-1, 2).astype(np.float32) + origin for c in parts]
