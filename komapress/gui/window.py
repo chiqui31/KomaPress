@@ -3,13 +3,13 @@ texts and logs on the right.
 
 [Layout]
     left     Open chapter (folder) or Open JSON / scope (all pages or current page) + Detect, OCR,
-             Order, Translate, Clean (one column) / Save / Export CSV, Import CSV (core/texts_csv.py) / Edit (undo / redo,
+             Order, Translate, Clean, Export PSD (one column) / Save / Export CSV, Import CSV (core/texts_csv.py) / Edit (undo / redo,
              delete), page list, current page info
     middle   page canvas (`canvas.PageCanvas`), below it: first / previous
-             page, kind checkboxes, cleaned page view + fit page, next / last page
+             page, kind checkboxes, cleaned / typeset page view + fit page, next / last page
     right    texts of the current page in reading order, each with its
-             translation below it (click: select the box; double-click: edit
-             the text, or the translation on its line; drag: reorder), log console
+             translation below it (`text_list.TextList`; click: select the box;
+             double-click: edit the text or the translation; drag: reorder), log console
              (records of the "komapress" logger), progress + Cancel (only
              while a step runs)
 
@@ -44,14 +44,21 @@ Right click on a text (its box or its row) opens its menu:
   Runs in the background like a step, and is one undo step.
 - Grow / Shrink mask by 1 px: the outline of its mask, all around. The menu
   stays open to repeat it; each click is an undo step.
-Editing a text (double-click its row; confirming it unchanged counts) marks
+Editing a text (double-click it in the list; confirming it unchanged counts) marks
 it checked. A doubtful text (read below OCR_FLAG_CONF, not checked yet) has a
 red row and a filled box.
+
+[Hidden boxes]
+Unticking "text" hides the boxes until the user ticks it again: choosing or
+editing a text in the list only marks its place with four corners (around the
+translation on the typeset page, else around the box), so the page stays
+readable. Only what needs the boxes shows them again:
+drawing one, the brush, growing / shrinking a mask.
 
 [Translations]
 Filled by the Translate step or imported from a .csv file (Export CSV, edit
 it outside, Import CSV); an import is one undo step, like a run.
-Double-clicking the translation line of a row edits it (undoable; emptied: no
+Double-clicking the translation in a row edits it (undoable; emptied: no
 translation). A text that
 changes loses its translation (see core/chapter.py).
 
@@ -59,6 +66,14 @@ changes loses its translation (see core/chapter.py).
 The Clean step removes the texts from the page images (core/clean.py); the
 "cleaned" checkbox below the page shows the cleaned version where there is
 one, keeping the zoom. Saved with the chapter (see core/chapter.py).
+
+[Typeset pages]
+The "typeset" checkbox shows the translations set on the cleaned page
+(pipeline/typeset.py). It is drawn again whenever the page changes, so it
+always matches the current texts: there is no step to run, nothing to save.
+Export PSD writes the same pages as layered files, on the chosen scope; PSDs
+already there may have been retouched by hand: the user is asked first.
+sazba, which draws them, is only imported when one of the two is used.
 """
 
 from __future__ import annotations
@@ -70,11 +85,11 @@ from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
-from PySide6.QtCore import QEvent, QModelIndex, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QKeySequence, QShortcut, QUndoStack
+from PySide6.QtCore import QModelIndex, QObject, QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QFont, QKeySequence, QShortcut, QUndoStack
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QListWidget,
-    QInputDialog, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QStyle,
+    QApplication, QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QListWidget,
+    QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QStyle,
     QSpinBox, QToolButton, QVBoxLayout, QWidget, QWidgetAction,
 )
 
@@ -88,6 +103,8 @@ from komapress.gui.edits import (
     AddText, Change, ChangeMask, ChangeRegion, DeleteText, EditCommand, EditText, EditTranslation, MergeTexts,
     MoveText, StepRun,
 )
+from komapress.gui.text_dialog import ask_text
+from komapress.gui.text_list import TRANSLATION, TextList
 from komapress.gui.worker import Job, PageWorker
 from komapress.pipeline.clean import clean_pages, load_inpainter
 from komapress.pipeline.detection import detect_pages, load_detector
@@ -112,21 +129,17 @@ LOG_COLORS = {logging.WARNING: "#b36b00", logging.ERROR: "#c62828"}
 EDIT_KIND = "text"           # the only kind that can be drawn / edited (boxes only:
                              # meaningless for bubbles and sfx, rarely rectangular)
 VISIBLE_KINDS = {"text"}     # kinds shown when the app opens
-EDIT_HINT = ("Drag: new text box. Click a text box: select it, drag it to move it, "
-             "its handles to resize it, the round handle to rotate it (Shift: 15° steps). "
-             "Shift + click: select several texts, then Merge (M). "
-             "Right click: read this text only, as columns or lines; grow or shrink its mask. "
-             "Pan: middle button or Space + drag. "
-             "Brush (B): drag paints the selected text's mask, right drag erases, "
-             "[ ] size, Ctrl + click selects another text.")
+# Mouse actions listed under the edit buttons: with the brush off / on
+BOX_HELP = (("New box", "drag"), ("Select", "click"), ("Select several", "Shift + click"),
+            ("Move", "drag the box"), ("Resize, rotate", "drag a handle"),
+            ("Read again, mask", "right-click"), ("Pan", "Space + drag"))
+BRUSH_HELP = (("Add to the mask", "drag"), ("Erase", "right drag"), ("Brush size", "[ and ]"),
+              ("Select another text", "Ctrl + click"), ("Pan", "Space + drag"))
 BRUSH_SIZES = (2, 400, 24)  # brush diameter, page pixels: min, max, default
 BRUSH_STEP = 1.25           # [ and ] scale the brush by this
 SAVE_DIRTY_STYLE = "QPushButton { font-weight: bold; color: #c62828; }"
-NO_TEXT_COLOR = QColor(150, 150, 150)  # text list: box not read yet
 MENU_BUTTON_STYLE = ("QPushButton { text-align: left; border: none; padding: 5px 24px; }"
                      "QPushButton:hover { background: palette(highlight); color: palette(highlighted-text); }")
-TRANSLATION_INDENT = "      "            # text list: translation line below the text
-DOUBT_COLOR = QColor(255, 210, 210)    # text list: background of a doubtful text
 
 
 # ------------------------------------------------------------------------------
@@ -164,6 +177,8 @@ class MainWindow(QMainWindow):
         self.before_run: list[tuple[Page, object, str, Any]] = []  # values a run may change
         self.text_rows: list[TextRegion] = []  # text list row -> text region
         self.reading: TextRegion | None = None  # text being read alone (right click)
+        self.typesetter: Any = None  # of the typeset view, loaded on its first use
+        self.shown_warnings: tuple[Page, list[str]] | None = None  # last ones of that view
 
         self.undo_stack = QUndoStack(self)
         # Bound methods, not lambdas: Qt drops these connections when the window
@@ -250,6 +265,10 @@ class MainWindow(QMainWindow):
         self.clean_button.setToolTip("Remove the texts from the page images "
                                      "(replaces the previous cleaned pages)")
         self.clean_button.clicked.connect(self.start_clean)
+        self.psd_button = QPushButton("Export PSD")
+        self.psd_button.setToolTip("Write the typeset pages as layered Photoshop files, in the \"typeset\" "
+                                   "folder of the chapter (unsaved edits included)")
+        self.psd_button.clicked.connect(self.start_psd_export)
 
         self.save_button = QPushButton("Save")
         self.save_button.setToolTip("Write the chapter's JSON and its cleaned pages, in its folder (Ctrl+S)")
@@ -282,7 +301,7 @@ class MainWindow(QMainWindow):
         self.brush_button = QPushButton("Brush")
         self.brush_button.setCheckable(True)
         self.brush_button.setToolTip("Paint the selected text's mask: drag adds, right drag erases (B)")
-        self.brush_button.toggled.connect(self.view.set_brush)
+        self.brush_button.toggled.connect(self.on_brush_toggled)
         self.brush_size = QSpinBox()
         self.brush_size.setRange(*BRUSH_SIZES[:2])
         self.brush_size.setValue(BRUSH_SIZES[2])
@@ -293,9 +312,10 @@ class MainWindow(QMainWindow):
         brush_row = QHBoxLayout()
         brush_row.addWidget(self.brush_button)
         brush_row.addWidget(self.brush_size)
-        hint = QLabel(EDIT_HINT)
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color: #707070;")
+        self.help = QLabel()
+        self.help.setWordWrap(True)
+        self.help.setStyleSheet("color: #707070;")
+        self.update_help()
 
         undo_row = QHBoxLayout()
         undo_row.addWidget(self.undo_button)
@@ -315,7 +335,7 @@ class MainWindow(QMainWindow):
         layout.addSpacing(8)
         layout.addWidget(self.scope_box)
         for button in (self.detect_button, self.ocr_button, self.order_button, self.translate_button,
-                       self.clean_button):
+                       self.clean_button, self.psd_button):
             layout.addWidget(button)  # one column, in pipeline order
         layout.addSpacing(8)
         layout.addWidget(self.save_button)
@@ -328,7 +348,7 @@ class MainWindow(QMainWindow):
         delete_row.addWidget(self.merge_button)
         layout.addLayout(delete_row)
         layout.addLayout(brush_row)
-        layout.addWidget(hint)
+        layout.addWidget(self.help)
         layout.addSpacing(12)
         layout.addWidget(QLabel("Pages"))
         layout.addWidget(self.page_list, stretch=1)
@@ -336,17 +356,12 @@ class MainWindow(QMainWindow):
         return panel
 
     def _build_right_panel(self) -> QWidget:
-        self.text_list = QListWidget()
-        self.text_list.setWordWrap(True)
+        self.text_list = TextList()
         self.text_list.currentRowChanged.connect(self.on_text_row_chosen)
-        self.text_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
-        self.text_list.itemDoubleClicked.connect(self.on_text_row_edit)
-        self.text_list.viewport().installEventFilter(self)  # double-click position: text or translation line
-        self.double_click_pos = QPointF()
-        self.text_list.setToolTip("Reading order, translation below each text: drag a row to move "
-                                  "the text, double-click the text to edit (or confirm) it, "
-                                  "double-click the translation to edit it, "
-                                  "right-click to read it alone or to grow / shrink its mask")
+        self.text_list.edit_requested.connect(self.on_text_edit)
+        self.text_list.setToolTip("Double-click a text or its translation to edit it (Enter, F2)\n"
+                                  "Drag a row to change the reading order\n"
+                                  "Right-click to read the text again or change its mask")
         self.text_list.model().rowsMoved.connect(self.on_text_rows_moved)
         self.text_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.text_list.customContextMenuRequested.connect(self.on_text_list_menu)
@@ -397,7 +412,7 @@ class MainWindow(QMainWindow):
 
     def _build_middle_panel(self) -> QWidget:
         """Page canvas with its controls below it:
-        |<  <   [x] panel [x] bubble [x] sfx [x] text   [x] cleaned   Fit page   >  >|"""
+        |<  <   [x] panel [x] bubble [x] sfx [x] text   [x] cleaned [x] typeset   Fit page   >  >|"""
         icons = QStyle.StandardPixmap
         self.nav_buttons: dict[str, QToolButton] = {}
         for name, icon, tip, slot in (
@@ -423,6 +438,10 @@ class MainWindow(QMainWindow):
         self.cleaned_box = QCheckBox("cleaned")
         self.cleaned_box.setToolTip("Show the page without its texts (Clean step), where it was cleaned")
         self.cleaned_box.toggled.connect(lambda _on: self.refresh_image())
+        self.typeset_box = QCheckBox("typeset")
+        self.typeset_box.setToolTip("Show the translations set on the cleaned page, as Export PSD writes them "
+                                    "(untick \"text\" to hide the boxes)")
+        self.typeset_box.toggled.connect(lambda _on: self.refresh_image())
         fit = QPushButton("Fit page")
         fit.setToolTip("Reset the zoom so the whole page fits the panel (F)")
         fit.clicked.connect(self.view.fit)
@@ -436,6 +455,7 @@ class MainWindow(QMainWindow):
             controls.addWidget(box)
         controls.addSpacing(12)
         controls.addWidget(self.cleaned_box)
+        controls.addWidget(self.typeset_box)
         controls.addSpacing(12)
         controls.addWidget(fit)
         controls.addStretch(1)
@@ -619,14 +639,42 @@ class MainWindow(QMainWindow):
                                f"{page.filename}  ({page.width}x{page.height})")
 
     def page_image(self, page: Page):
-        """Pixels to show: the cleaned page when asked for and there is one,
-        else the original (always decoded: it gives the page size)."""
+        """Pixels to show: the typeset or the cleaned page when asked for and
+        there is one, else the original (always decoded: it gives the page
+        size). The corners marking a hidden text follow (`PageCanvas.marks`)."""
         rgb = page.load_image()
+        self.view.marks = {}
+        if self.typeset_box.isChecked():
+            typeset = self.typeset_image(page)
+            if typeset is not None:
+                return typeset
         cleaned = page.load_cleaned(rgb) if self.cleaned_box.isChecked() else None
         return cleaned if cleaned is not None else rgb
 
+    def typeset_image(self, page: Page) -> np.ndarray | None:
+        """The page with its translations, None if it can't be drawn (logged)."""
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            from komapress.pipeline.typeset import load_typesetter, preview  # see [Typeset pages]
+            if self.typesetter is None:
+                self.typesetter = load_typesetter()
+            pixels, boxes, warnings = preview(self.typesetter, page)
+        except Exception as exc:  # no sazba, no font, ...
+            log.error("%s: could not be typeset -- %s", page.filename, exc)
+            return None
+        finally:
+            QApplication.restoreOverrideCursor()
+        if (page, warnings) != self.shown_warnings:  # not again after each edit
+            self.shown_warnings = (page, warnings)
+            for warning in warnings:
+                log.warning("%s: %s", page.filename, warning)
+        self.view.marks = {region: QRectF(QPointF(x1, y1), QPointF(x2, y2))
+                           for region, (x1, y1, x2, y2) in boxes.items()}
+        return pixels
+
     def refresh_image(self) -> None:
-        """Show the current page's cleaned / original image, keeping the zoom."""
+        """Show the current page's typeset / cleaned / original image, keeping
+        the zoom."""
         page = self.current_page
         if page is not None:
             try:
@@ -653,6 +701,8 @@ class MainWindow(QMainWindow):
             self.nav_buttons[name].setEnabled(0 <= row < count - 1)
 
     def update_visibility(self) -> None:
+        if not self.kind_boxes[EDIT_KIND].isChecked():
+            self.brush_button.setChecked(False)  # it paints the masks: not while they are hidden
         self.view.set_visible({kind: box.isChecked() for kind, box in self.kind_boxes.items()})
 
     def update_counts(self, page: Page | None) -> None:
@@ -669,6 +719,8 @@ class MainWindow(QMainWindow):
         index = self.chapter.pages.index(page)
         if index != self.page_list.currentRow():
             self.page_list.setCurrentRow(index)  # undo / redo of an edit on another page
+        elif self.typeset_box.isChecked():
+            self.refresh_image()
         self.view.set_regions(page.regions, select=select)
         self.update_counts(page)
         self.update_visibility()
@@ -712,6 +764,19 @@ class MainWindow(QMainWindow):
         box = region.box.extended(np.concatenate(polygons)) if added else region.box
         self._push(ChangeMask(self.page_edited, self.current_page, region, action, polygons, box))
 
+    def on_brush_toggled(self, on: bool) -> None:
+        if on:
+            self.kind_boxes[EDIT_KIND].setChecked(True)  # see update_visibility
+        self.view.set_brush(on)
+        self.update_help()
+
+    def update_help(self) -> None:
+        """Mouse actions of the current tool (boxes or brush), one per line."""
+        rows = BRUSH_HELP if self.brush_button.isChecked() else BOX_HELP
+        self.help.setText("<table cellspacing=0 cellpadding=1>" + "".join(
+            f"<tr><td><b>{html.escape(action)}</b></td><td style='padding-left:8px'>{html.escape(how)}</td></tr>"
+            for action, how in rows) + "</table>")
+
     def scale_brush(self, factor: float) -> None:
         if not self.brush_size.isEnabled():  # a step is running
             return
@@ -729,21 +794,10 @@ class MainWindow(QMainWindow):
     # Texts --------------------------------------------------------------------
 
     def update_text_list(self, page: Page | None) -> None:
-        """One row per text box of the page: "n. text", grayed when not read,
-        red when doubtful, its translation (if any) on a second line."""
+        """One row per text box of the page (see text_list.py)."""
         self.text_rows = list(page.texts) if page else []
         self.text_list.blockSignals(True)
-        self.text_list.clear()
-        for n, e in enumerate(self.text_rows, start=1):
-            item = QListWidgetItem(f"{n}. {e.text}" if e.text else
-                                   f"{n}. (empty)" if e.text == "" else f"{n}. (not read)")
-            if e.translation:
-                item.setText(f"{item.text()}\n{TRANSLATION_INDENT}{e.translation}")
-            if not e.text:
-                item.setForeground(NO_TEXT_COLOR)
-            if e.doubtful:
-                item.setBackground(DOUBT_COLOR)
-            self.text_list.addItem(item)
+        self.text_list.set_texts(self.text_rows)
         selected = self.view.selected
         self.text_list.setCurrentRow(self.text_rows.index(selected) if selected in self.text_rows else -1)
         self.text_list.blockSignals(False)
@@ -760,7 +814,6 @@ class MainWindow(QMainWindow):
 
     def on_text_row_chosen(self, row: int) -> None:
         if 0 <= row < len(self.text_rows):
-            self.kind_boxes[EDIT_KIND].setChecked(True)  # hidden boxes can't be selected
             self.view.select(self.text_rows[row])
 
     def on_text_list_menu(self, pos: QPoint) -> None:
@@ -796,45 +849,23 @@ class MainWindow(QMainWindow):
         if not polygons:
             log.warning("The mask is too thin to shrink further")
             return
+        self.kind_boxes[EDIT_KIND].setChecked(True)  # to see what it does
         self._change_mask(region, "grow mask" if pixels > 0 else "shrink mask", polygons, added=pixels > 0)
 
-    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
-        if obj is self.text_list.viewport() and event.type() == QEvent.Type.MouseButtonDblClick:
-            self.double_click_pos = event.position()  # read by on_text_row_edit, emitted right after
-        return super().eventFilter(obj, event)
-
-    def _on_translation_line(self, item: QListWidgetItem) -> bool:
-        """Whether the last double-click on `item` hit its translation line
-        (below the text, which may wrap over several lines)."""
-        lines = item.text().split("\n")
-        if len(lines) < 2:
-            return False
-        style = self.text_list.style()
-        rect = self.text_list.visualItemRect(item)
-        margin = style.pixelMetric(style.PixelMetric.PM_FocusFrameHMargin) + 1  # text margin, each side
-        area = QRect(0, 0, rect.width() - 2 * margin, 1 << 20)
-        metrics = QFontMetrics(item.font())
-        flags = int(Qt.TextFlag.TextWordWrap)
-        text_height = metrics.boundingRect(area, flags, lines[0]).height()
-        top = rect.top() + (rect.height() - metrics.boundingRect(area, flags, item.text()).height()) / 2
-        return self.double_click_pos.y() >= top + text_height
-
-    def on_text_row_edit(self, item: QListWidgetItem) -> None:
-        row = self.text_list.row(item)
+    def on_text_edit(self, row: int, part: str) -> None:
+        """Edit a text, or its translation, from its row."""
         page = self.current_page
         if page is None or self.busy or not 0 <= row < len(self.text_rows):
             return
         region = self.text_rows[row]
-        if self._on_translation_line(item):
-            translation, ok = QInputDialog.getText(self, "Edit translation", f"Translation {row + 1}:",
-                                                   text=region.translation or "")
-            translation = translation.strip() or None
-            if ok and translation != region.translation:
-                self._push(EditTranslation(self.page_edited, page, region, translation))
+        if part == TRANSLATION:
+            translation = ask_text(self, "Edit translation", f"Translation {row + 1}:", region.translation or "")
+            if translation is not None and (translation or None) != region.translation:
+                self._push(EditTranslation(self.page_edited, page, region, translation or None))
             return
-        text, ok = QInputDialog.getText(self, "Edit text", f"Text {row + 1}:", text=region.text or "")
-        if ok:
-            self._push(EditText(self.page_edited, page, region, text.strip()))
+        text = ask_text(self, "Edit text", f"Text {row + 1}:", region.text or "")
+        if text is not None:
+            self._push(EditText(self.page_edited, page, region, text))
 
     def delete_selected(self) -> None:
         region = self.view.selected
@@ -870,6 +901,7 @@ class MainWindow(QMainWindow):
         self.order_button.setEnabled(has_pages and idle)
         self.translate_button.setEnabled(has_pages and idle)
         self.clean_button.setEnabled(has_pages and idle)
+        self.psd_button.setEnabled(has_pages and idle)
         self.scope_box.setEnabled(has_pages and idle)
         self.save_button.setEnabled(self.chapter is not None and idle)
         self.export_button.setEnabled(self.chapter is not None and idle)
@@ -943,6 +975,42 @@ class MainWindow(QMainWindow):
         # A cleaning run replaces the cleaned image of each page
         snapshot = lambda pages: [(p, p, "cleaned", p.cleaned) for p in pages]
         self._start_step("cleaning", load_inpainter, clean_pages, snapshot)
+
+    def start_psd_export(self) -> None:
+        targets = self._targets()
+        existing = [page for _, page in targets if page.psd_path.exists()]
+        if existing:
+            answer = self.ask_replace(existing)
+            if answer is None:
+                return
+            if not answer:
+                targets = [(i, page) for i, page in targets if page not in existing]
+                if not targets:
+                    log.info("Nothing to export: every page already has its PSD")
+                    return
+
+        def load() -> Any:
+            from komapress.pipeline.typeset import load_typesetter  # see [Typeset pages]
+            return load_typesetter()
+
+        def job(*args: Any) -> None:
+            from komapress.pipeline.typeset import typeset_pages
+            typeset_pages(*args)
+
+        self._start_step("PSD export", load, job, lambda _pages: [], targets=targets)
+
+    def ask_replace(self, pages: list[Page]) -> bool | None:
+        """Whether to replace the PSDs of `pages` (False: leave them out of the
+        export, None: cancel)."""
+        box = QMessageBox(QMessageBox.Icon.Warning, "Export PSD",
+                          f"{len(pages)} page(s) already have a PSD in {pages[0].psd_path.parent}.\n"
+                          "Replacing them loses any change made to them in Photoshop.", parent=self)
+        replace = box.addButton("Replace", QMessageBox.ButtonRole.DestructiveRole)
+        keep = box.addButton("Keep them", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(keep)
+        box.exec()
+        return {replace: True, keep: False}.get(box.clickedButton())
 
     def _start_step(
         self,
@@ -1023,8 +1091,8 @@ class MainWindow(QMainWindow):
             self.update_counts(page)
             self.update_visibility()
             self.update_text_list(page)
-            if self.cleaned_box.isChecked():
-                self.refresh_image()  # a cleaning run undone / redone
+            if self.cleaned_box.isChecked() or self.typeset_box.isChecked():
+                self.refresh_image()  # e.g. a cleaning run undone / redone
 
     # Logs ---------------------------------------------------------------------
 

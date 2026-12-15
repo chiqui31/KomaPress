@@ -1,4 +1,8 @@
-"""Path management and model options."""
+"""Path management and model options.
+
+To change some of them on this computer only, write them in
+`komapress/config_local.py` (not in the repository), e.g. `FONT_PATH`.
+"""
 
 from pathlib import Path
 
@@ -18,3 +22,15 @@ IOU_THRESHOLD = 0.45
 OCR_BATCH_SIZE = 8
 # OCR: a text read with a lower confidence is flagged until the user checks it
 OCR_FLAG_CONF = 0.9
+
+# Typesetting: font, and type sizes in pixels on a page 1365 pixels high (scaled to the others,
+# see core/typeset.py)
+FONT_PATH: Path | None = None  # none is provided: set yours in config_local.py
+FONT_SIZE = 21
+FONT_SIZE_MIN = 18
+FONT_SIZE_MAX = 24
+
+try:
+    from komapress.config_local import *  # last: replaces the values above
+except ModuleNotFoundError:
+    pass

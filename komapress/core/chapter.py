@@ -66,6 +66,7 @@ from komapress.core.box import Box
 log = logging.getLogger("komapress")
 
 CLEANED_DIR = "cleaned"  # see [Cleaned pages]
+TYPESET_DIR = "typeset"  # PSDs exported by pipeline/typeset.py
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 
 
@@ -167,18 +168,29 @@ class Page:
         """Where the patch is saved."""
         return self.path.parent / CLEANED_DIR / f"{self.filename}.png"
 
+    @property
+    def psd_path(self) -> Path:
+        """Where its PSD is exported."""
+        return self.path.parent / TYPESET_DIR / f"{self.path.stem}.psd"
+
     def load_cleaned(self, image: np.ndarray) -> np.ndarray | None:
         """Pixels of the cleaned page (RGB): the patch over `image` (the page,
         RGB). None if not cleaned, or if the patch does not fit the page."""
+        patch = self.load_patch()
+        return None if patch is None else apply_patch(image, patch)
+
+    def load_patch(self) -> np.ndarray | None:
+        """Pixels of the patch (RGBA). None if not cleaned, or if it does not
+        fit the page (whose image must have been loaded)."""
         if self.cleaned is None:
             return None
         data = np.frombuffer(self.cleaned, np.uint8)
         patch = cv2.imdecode(data, cv2.IMREAD_UNCHANGED) if data.size else None
-        if patch is None or patch.shape != (*image.shape[:2], 4):
+        if patch is None or patch.shape != (self.height, self.width, 4):
             log.warning("%s: its cleaned patch is unreadable or of another size: clean the page again",
                         self.filename)
             return None
-        return apply_patch(image, cv2.cvtColor(patch, cv2.COLOR_BGRA2RGBA))
+        return cv2.cvtColor(patch, cv2.COLOR_BGRA2RGBA)
 
     @property
     def regions(self) -> list[Region]:

@@ -25,6 +25,8 @@ In brush mode (`set_brush`), the selected region's mask is painted instead:
     or Ctrl + click
 The brush is drawn as a circle under the cursor; the selected box is only
 outlined then (it grows with the mask).
+While its kind is hidden, the selected region (from the text list) is only
+marked by four corners (around its box, or its place in `marks`) and can't be edited with the mouse.
 Hovering a region highlights it and shows its confidence (the color gives its
 kind), and for a read text its OCR confidence. A doubtful text (see
 core/chapter.py) is drawn filled.
@@ -90,6 +92,8 @@ FIT_MARGIN = 16          # screen pixels around a fitted page
 HANDLE_SIZE = 9          # selection handles, screen pixels
 MIN_BOX_SIZE = 6         # smallest box that can be drawn / resized, screen pixels
 ROTATE_HANDLE_GAP = 24   # rotation handle: distance above the top side, screen pixels
+CORNER_SIZE = 12         # corners of a selected hidden box: length and distance
+CORNER_GAP = 5           # from the box, screen pixels
 ROTATE_SNAP = 15         # degrees, rotation steps with Shift
 BRUSH_RADIUS = 12        # default brush radius, page pixels
 
@@ -223,6 +227,7 @@ class PageCanvas(QGraphicsView):
         self.page_item: QGraphicsPixmapItem | None = None
         self.hovered: QGraphicsPathItem | None = None
         self.selected: Region | None = None
+        self.marks: dict[Region, QRectF] = {}  # where a hidden region is marked, instead of its box
         self.extra: list[Region] = []  # also selected (Shift + click), see `selection`
         self.hover_label = OutlinedText()
         self.draw_preview = QGraphicsRectItem()
@@ -271,6 +276,7 @@ class PageCanvas(QGraphicsView):
         original), keeping the regions and the zoom."""
         if self.page_item is not None:
             self.page_item.setPixmap(pixmap)
+            self.viewport().update()  # the marks may have moved
 
     def set_regions(self, regions: list[Region], select: Region | None = None) -> None:
         """(Re)draw the regions without touching the page image or the zoom.
@@ -322,8 +328,9 @@ class PageCanvas(QGraphicsView):
                 item.setVisible(kinds.get(kind, True))
         if self.hovered is not None and not self.hovered.isVisible():
             self._set_hovered(None)
-        if self.selected is not None and not self.items_by_region[self.selected].isVisible():
-            self._set_selected(None)
+        if self._selection_hidden():
+            self._set_selected(self.selected)  # alone: the others can't be seen
+        self.viewport().update()  # handles or corners
 
     def set_editable(self, editable: bool) -> None:
         """Read-only while a step rewrites the pages (no brush circle either)."""
@@ -354,6 +361,10 @@ class PageCanvas(QGraphicsView):
     def selection(self) -> list[Region]:
         """Every selected region: the selected one first, then the Shift + clicked ones."""
         return [self.selected, *self.extra] if self.selected is not None else []
+
+    def _selection_hidden(self) -> bool:
+        """Whether there is a selected region whose kind is hidden."""
+        return self.selected is not None and not self.items_by_region[self.selected].isVisible()
 
     def _restyle(self, region: Region) -> None:
         """Thick outline when selected or hovered."""
@@ -393,11 +404,11 @@ class PageCanvas(QGraphicsView):
         self._set_selected(None)
 
     def select(self, region: Region) -> None:
-        """Select `region` (e.g. from the text list) and scroll it into view."""
+        """Select `region` (e.g. from the text list), hidden or not, and scroll
+        it into view."""
         item = self.items_by_region.get(region)
         if item is None or not self.editable:
             return
-        item.setVisible(True)
         self._set_selected(region)
         self.ensureVisible(item, 40, 40)
 
@@ -442,7 +453,7 @@ class PageCanvas(QGraphicsView):
     def _handle_points(self) -> dict[str, QPointF]:
         """Handle centers of the selected region, viewport pixels: the 8 resize
         handles, then "rotate" above the top side."""
-        if self.selected is None or self.brush:
+        if self.selected is None or self.brush or self._selection_hidden():
             return {}
         frame, angle = self._selected_box()
         to_page = _rotation(frame, angle)
@@ -470,7 +481,9 @@ class PageCanvas(QGraphicsView):
         """Selected box: thin outline, white square handles with the region's
         color, screen-sized, and a round rotation handle on a stem above the
         top side. Brush mode: the outline alone, and the brush circle under the
-        cursor."""
+        cursor. Hidden region: the corners of its box."""
+        if self._selection_hidden():
+            return self._draw_corners(painter)
         if self.brush and self.selected is not None:
             box, drag = self.selected.box, self.drag
             if drag is not None and drag.mode == "paint" and drag.polygons and not drag.erase:
@@ -508,6 +521,37 @@ class PageCanvas(QGraphicsView):
             painter.drawRect(r)
         painter.drawEllipse(rotate.adjusted(-1, -1, 1, 1))
         painter.restore()
+
+    def _draw_corners(self, painter: QPainter) -> None:
+        """Corners just outside the selected box, or its mark, screen-sized:
+        show where the text is without covering it."""
+        corners = [QPointF(self.mapFromScene(p)) for p in self._corners_with_margin()]
+        path = QPainterPath()
+        for i, corner in enumerate(corners):
+            ends = []
+            for other in (corners[i - 1], corners[(i + 1) % 4]):
+                side = other - corner
+                length = math.hypot(side.x(), side.y())
+                ends.append(corner + side * (min(CORNER_SIZE, length / 3) / max(length, 1e-6)))
+            path.moveTo(ends[0])
+            path.lineTo(corner)
+            path.lineTo(ends[1])
+        color = self.items_by_region[self.selected].pen().color()
+        painter.save()
+        painter.resetTransform()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for c, width in ((QColor(255, 255, 255), 5), (color, 2.5)):  # visible on any background
+            painter.setPen(QPen(c, width))
+            painter.drawPath(path)
+        painter.restore()
+
+    def _corners_with_margin(self) -> list[QPointF]:
+        mark = self.marks.get(self.selected)
+        frame, angle = (mark, 0.0) if mark is not None else self._selected_box()
+        m = CORNER_GAP / self.zoom
+        polygon = _rotation(frame, angle).map(QPolygonF(frame.adjusted(-m, -m, m, m)))
+        return [polygon.at(i) for i in range(4)]
 
     # Mouse --------------------------------------------------------------------
 

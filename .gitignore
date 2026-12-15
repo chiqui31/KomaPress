@@ -2,5 +2,8 @@ __pycache__/
 .venv/
 .vscode/
 
+# Personal settings (see komapress/config.py)
+komapress/config_local.py
+
 # ONNX models (graph + weights), downloaded separately (see README)
 models/

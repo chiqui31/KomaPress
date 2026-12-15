@@ -12,6 +12,7 @@ Current scope:
 - translate them from Japanese to English with a fast local model, or import
   your own translations (CSV)
 - remove the texts from the images (plain fill or inpainting)
+- set the translations in the bubbles and export the pages as layered PSD files
 - save the progress as JSON and the cleaned pages as PNG
 
 ## Setup
@@ -59,6 +60,22 @@ models/
   (all files side by side in one folder)
 - Cleaning: `LaMa-Large-ONNX-FP32.onnx` from [https://huggingface.co/neavo/LaMa-Large-ONNX-FP32](https://huggingface.co/neavo/LaMa-Large-ONNX-FP32)
 
+Typesetting also needs:
+
+- the `sazba` library, which draws the text and writes the PSD files. It is not
+  on PyPI yet: install it from its own folder (`pip install -e <folder>`). The
+  rest of the app works without it.
+- a comic font, not provided because most of them can't be redistributed. Create
+  `komapress/config_local.py`, which stays out of the repository, with its path:
+
+  ```python
+  from pathlib import Path
+
+  FONT_PATH = Path(r"C:\path\to\font.otf")
+  ```
+
+  `FONT_SIZE`, `FONT_SIZE_MIN` and `FONT_SIZE_MAX` can be set there too.
+
 ## Usage
 
 ```bash
@@ -70,7 +87,7 @@ The window has three parts:
 - **Left**: open a chapter (a folder of images, or its saved JSON), run the
   steps, save, export / import texts, edit tools, page list
 - **Middle**: the page and its detected regions; the bar below changes page,
-  shows / hides each kind of region and switches to the cleaned page
+  shows / hides each kind of region and switches to the cleaned or typeset page
 - **Right**: the texts of the page with their translations, logs, progress
 
 ### Steps
@@ -88,10 +105,16 @@ A run is a single undo step, and nothing is saved until you press `Ctrl+S`.
 5. **Clean** removes the texts from the image (sfx are kept): plain
    backgrounds are filled, the rest is inpainted. Tick `cleaned` below the page
    to see the result, and run it again after changing texts or masks.
+6. **Export PSD** writes one Photoshop file per page: the original, the cleaned
+   parts and one editable layer per translation. Tick `typeset` below the page
+   to see the result first; it always follows the current translations. Texts
+   that do not fit their bubble are listed in the logs.
 
 ### Editing
 
 Only the texts can be edited; panels, bubbles and sfx are hidden by default.
+Untick `text` below the page to read the typeset result without the boxes: the
+text chosen in the list is then only marked by four corners.
 
 | Action | How |
 |---|---|
@@ -101,7 +124,7 @@ Only the texts can be edited; panels, bubbles and sfx are hidden by default.
 | Delete | `Delete` |
 | Merge selected texts | `M` |
 | Reorder | drag a row of the text list |
-| Edit text or translation | double-click it in the text list |
+| Edit text or translation | double-click it in the text list (or `Enter`), the Japanese or the English line |
 | Read a dense text again | right-click, *Read as vertical columns* / *horizontal lines* |
 | Grow / shrink the mask | right-click, *Grow mask by 1 px* / *Shrink mask by 1 px* |
 | Paint the mask | `B`, then drag (right drag or `Alt` + drag: erase, `[` / `]`: brush size) |
@@ -130,6 +153,7 @@ Everything is saved in the chapter folder, so it can be moved or renamed:
 - `<folder name>.json`: regions, texts, translations and reading order
 - `cleaned/<image file name>.png`: the replaced pixels only, as a transparent
   image to lay over the original page
+- `typeset/<image name>.psd`: written by *Export PSD* only
 
 ## Layout
 
@@ -143,6 +167,7 @@ komapress/
 │   ├── clean.py         text removal: bubble fill or LaMa
 │   ├── chapter.py       Region / TextRegion / Page / Chapter + JSON save / load
 │   ├── lines.py         cuts a dense text between its lines
+│   ├── typeset.py       layout of the translations: place, size, line breaks
 │   ├── texts_csv.py     chapter texts to / translations from .csv
 │   └── order.py         reading order of the texts (X-Y cut)
 ├── ai/                  model wrappers (arrays in, plain results out)
@@ -155,10 +180,13 @@ komapress/
 │   ├── detection.py
 │   ├── ocr.py           crops + batches across pages, reading of one text
 │   ├── order.py
-│   └── translate.py     one model call per page, texts without Japanese kept
+│   ├── translate.py     one model call per page, texts without Japanese kept
+│   └── typeset.py       typeset view and PSD export (sazba)
 └── gui/                 PySide6
     ├── window.py        main window and panels
     ├── canvas.py        page canvas: zoom, pan, overlays, hover, box editing
+    ├── text_list.py     texts of the page and their translations
+    ├── text_dialog.py   dialog to edit one of them
     ├── edits.py         undoable edits
     └── worker.py        background thread for the steps
 ```
