@@ -60,21 +60,22 @@ models/
   (all files side by side in one folder)
 - Cleaning: `LaMa-Large-ONNX-FP32.onnx` from [https://huggingface.co/neavo/LaMa-Large-ONNX-FP32](https://huggingface.co/neavo/LaMa-Large-ONNX-FP32)
 
-Typesetting also needs:
+Typesetting also needs at least one comic font (`.otf` or `.ttf`), not provided
+because most of them can't be redistributed. Create `komapress/config_local.py`,
+which stays out of the repository, with yours (the first one is the default):
 
-- the `sazba` library, which draws the text and writes the PSD files. It is not
-  on PyPI yet: install it from its own folder (`pip install -e <folder>`). The
-  rest of the app works without it.
-- a comic font, not provided because most of them can't be redistributed. Create
-  `komapress/config_local.py`, which stays out of the repository, with its path:
+```python
+from pathlib import Path
 
-  ```python
-  from pathlib import Path
+FONTS = {
+    "dialogue": Path(r"C:\path\to\font.otf"),
+    "shout": Path(r"C:\path\to\other.otf"),
+}
+FONT_SIZES = (18, 21, 24)  # optional: smallest, reference, largest
+```
 
-  FONT_PATH = Path(r"C:\path\to\font.otf")
-  ```
-
-  `FONT_SIZE`, `FONT_SIZE_MIN` and `FONT_SIZE_MAX` can be set there too.
+Sizes are in pixels, as in the PSD files. Without `FONT_SIZES`, each page gets
+sizes suited to its resolution (18, 21, 24 when it is 1365 pixels high).
 
 ## Usage
 
@@ -110,6 +111,10 @@ A run is a single undo step, and nothing is saved until you press `Ctrl+S`.
    to see the result first; it always follows the current translations. Texts
    that do not fit their bubble are listed in the logs.
 
+The size of a text is automatic: near the reference one, and towards the
+smallest or the largest when its bubble calls for it. To give a text another
+font or an exact size, double-click its translation.
+
 ### Editing
 
 Only the texts can be edited; panels, bubbles and sfx are hidden by default.
@@ -133,7 +138,8 @@ text chosen in the list is then only marked by four corners.
 | Change page | `Left` / `Right`, `Home` / `End` |
 | Save | `Ctrl+S` |
 
-- The **box** is what OCR reads, the **mask** is what *Clean* removes. Painting
+- The **box** is what OCR reads, the **mask** (plus 2 px all
+  around) is what *Clean* removes. Painting
   outside the box makes it grow, so OCR reads the added part too.
 - Moving, resizing or rotating a box clears its text and its painted mask.
 - OCR can skip or repeat lines in long texts (about 10 lines or more): that is
@@ -186,7 +192,7 @@ komapress/
     ├── window.py        main window and panels
     ├── canvas.py        page canvas: zoom, pan, overlays, hover, box editing
     ├── text_list.py     texts of the page and their translations
-    ├── text_dialog.py   dialog to edit one of them
+    ├── text_dialog.py   dialogs to edit them, with the font and size
     ├── edits.py         undoable edits
     └── worker.py        background thread for the steps
 ```

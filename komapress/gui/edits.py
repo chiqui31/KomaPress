@@ -8,7 +8,7 @@ Only texts are edited: a new one is read last, a deleted one comes back at
 its place in the reading order, `MoveText` changes its place, `ChangeMask`
 its mask (brush), `MergeTexts` makes one text of several, `EditText` its text (typed or confirmed: checked by the
 user). A changed text loses its translation. `EditTranslation` sets the
-translation (typed by the user).
+translation (typed by the user), its font and its size.
 """
 
 from __future__ import annotations
@@ -188,15 +188,18 @@ class EditText(EditCommand):
 
 
 class EditTranslation(EditCommand):
-    """New translation for a text region, typed by the user (None: none)."""
+    """New translation for a text region, typed by the user (None: none), with
+    its font and size (None: default, automatic)."""
 
-    def __init__(self, on_done: OnDone, page: Page, region: TextRegion, translation: str | None) -> None:
+    def __init__(self, on_done: OnDone, page: Page, region: TextRegion, translation: str | None,
+                 font: str | None, size: int | None) -> None:
         super().__init__(on_done, page, "edit translation")
         self.region = region
-        self.old, self.new = region.translation, translation
+        self.old = (region.translation, region.font, region.size)
+        self.new = (translation, font, size)
 
-    def _apply(self, value: str | None) -> None:
-        self.region.translation = value
+    def _apply(self, values: tuple[str | None, str | None, int | None]) -> None:
+        self.region.translation, self.region.font, self.region.size = values
         self.on_done(self.page, self.region)
 
     def redo(self) -> None:

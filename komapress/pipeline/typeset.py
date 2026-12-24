@@ -1,7 +1,8 @@
 """Typesetting over pages: the translations drawn on the cleaned pages with
 sazba, one layered PSD per page.
 
-The layout (place, size, line breaks) comes from core/typeset.py. The PSD
+The layout (place, size, line breaks) comes from core/typeset.py, the fonts and
+sizes from the config, or from the text itself when the user chose them. The PSD
 holds, from the bottom: the original page, the patch removing its texts (see
 core/clean.py) and a group of editable text layers, in reading order. Line
 breaks are written in the texts and hyphenation is off, so Photoshop keeps
@@ -15,7 +16,7 @@ color (see `_look`).
 The app shows the same document flattened (`preview`), made from the current
 translations each time: nothing about it is saved with the chapter.
 
-sazba is not on PyPI yet: it is only imported here.
+sazba is only imported here, when typesetting is first used.
 """
 
 from __future__ import annotations
@@ -45,14 +46,13 @@ PARAGRAPH = sb.ParagraphStyle("center", auto_leading=LEADING, hyphenation=sb.Hyp
 HYPHENATED = sb.ParagraphStyle("left", hyphenation=sb.Hyphenation(words_longer_than=5))
 
 
-class Typesetter:
+class Face:
     """A font, measured for the layout and drawn by sazba."""
 
     EM = 100  # size texts are measured at (widths are proportional to it)
 
-    def __init__(self, font: Path, sizes: Sizes) -> None:
+    def __init__(self, font: Path) -> None:
         self.font = sb.Font(font)
-        self.sizes = sizes
         metrics = self.font.metrics()
         self.cap_height = metrics.cap_height
         self.lowercase = metrics.x_height < 0.9 * metrics.cap_height  # comic fonts often have capitals only
@@ -119,7 +119,6 @@ class Typesetter:
         stroke = sb.Stroke(size=max(2, round(OUTLINE * size)), color=other, position="outside")
         return color, [stroke] if close.mean() > MIXED else []
 
-
     def ink_box(self, setting: Setting) -> tuple[float, float, float, float]:
         """x1, y1, x2, y2 around the letters of a text, from its layout (not
         drawn: within a few pixels, commas may run below)."""
@@ -128,12 +127,45 @@ class Typesetter:
                 setting.axis + half, setting.baselines[-1])
 
 
+class Typesetter:
+    """The fonts of the config, loaded when a text uses them."""
+
+    def __init__(self, fonts: dict[str, Path]) -> None:
+        """Fails when the default font (the first one) can't be used."""
+        if not fonts:
+            raise ValueError("no font chosen: set FONTS in komapress/config_local.py (see the README)")
+        self.fonts = fonts
+        self.default = next(iter(fonts))
+        self.problems: dict[str, str] = {}  # font that can't be used -> why
+        self._faces = {self.default: self._load(self.default)}
+
+    def _load(self, name: str) -> Face:
+        if name not in self.fonts:
+            raise ValueError("not in FONTS")
+        if not Path(self.fonts[name]).is_file():
+            raise FileNotFoundError(f"font not found: {self.fonts[name]} (FONTS in the config)")
+        return Face(Path(self.fonts[name]))
+
+    def face(self, region: TextRegion) -> Face:
+        """The font of a text; the default one if it can't be used (see `problems`)."""
+        name = region.font or self.default
+        if name not in self._faces:
+            try:
+                self._faces[name] = self._load(name)
+            except Exception as exc:  # unknown, missing or damaged
+                self.problems[name] = str(exc)
+                self._faces[name] = self._faces[self.default]
+        return self._faces[name]
+
+
 def load_typesetter() -> Typesetter:
-    if config.FONT_PATH is None:
-        raise ValueError("no font chosen: set FONT_PATH in komapress/config_local.py (see the README)")
-    if not config.FONT_PATH.is_file():
-        raise FileNotFoundError(f"font not found: {config.FONT_PATH} (FONT_PATH in the config)")
-    return Typesetter(config.FONT_PATH, Sizes(config.FONT_SIZE, config.FONT_SIZE_MIN, config.FONT_SIZE_MAX))
+    return Typesetter(config.FONTS)
+
+
+def _pixels(doc: sb.Document) -> np.ndarray:
+    """The flattened document, RGBA."""
+    image = doc.composite()
+    return np.frombuffer(image.pixels, np.uint8).reshape(image.height, image.width, 4)
 
 
 def build_page(typesetter: Typesetter, page: Page) -> tuple[sb.Document, list[Setting], list[str]]:
@@ -141,7 +173,7 @@ def build_page(typesetter: Typesetter, page: Page) -> tuple[sb.Document, list[Se
     the user about."""
     warnings = []
     image = page.load_image()
-    settings = typeset_page(page, typesetter, typesetter.sizes)
+    settings = typeset_page(page, typesetter.face, Sizes.on(page))
     doc = sb.Document(sb.Canvas(page.width, page.height))
     doc.add(sb.Layer(_image(cv2.cvtColor(image, cv2.COLOR_RGB2RGBA)), name="Page"))
     patch = page.load_patch()
@@ -152,7 +184,9 @@ def build_page(typesetter: Typesetter, page: Page) -> tuple[sb.Document, list[Se
     group = doc.add_group(sb.Group("Texts"))
     background = cv2.cvtColor(image if patch is None else apply_patch(image, patch), cv2.COLOR_RGB2GRAY)
     for setting in settings:
-        doc.add(typesetter.layer(setting, group, background))
+        doc.add(typesetter.face(setting.region).layer(setting, group, background))
+    warnings += [f"font \"{name}\" replaced by the default one -- {problem}"
+                 for name, problem in typesetter.problems.items() if any(s.region.font == name for s in settings)]
     warnings += [f"does not fit: {s.region.translation}" for s in settings if not s.fits]
     warnings += map(str, doc.warnings)
     return doc, settings, warnings
@@ -162,13 +196,14 @@ def _image(pixels: np.ndarray) -> sb.Image:
     return sb.Image(pixels.shape[1], pixels.shape[0], pixels.tobytes())
 
 
-def preview(typesetter: Typesetter, page: Page) -> tuple[np.ndarray, dict[TextRegion, tuple], list[str]]:
+def preview(
+    typesetter: Typesetter, page: Page,
+) -> tuple[np.ndarray, dict[TextRegion, tuple], dict[TextRegion, int], list[str]]:
     """Pixels (RGB) of the typeset page, as in its PSD, the box of each text
-    set on it (`Typesetter.ink_box`), and its warnings."""
+    set on it (`Face.ink_box`), its size, and the warnings."""
     doc, settings, warnings = build_page(typesetter, page)
-    image = doc.composite()
-    pixels = np.frombuffer(image.pixels, np.uint8).reshape(image.height, image.width, 4)
-    return pixels[..., :3].copy(), {s.region: typesetter.ink_box(s) for s in settings}, warnings
+    boxes = {s.region: typesetter.face(s.region).ink_box(s) for s in settings}
+    return _pixels(doc)[..., :3].copy(), boxes, {s.region: s.size for s in settings}, warnings
 
 
 def typeset_pages(

@@ -33,7 +33,7 @@ Moving, resizing or rotating a box clears its OCR text and drops its mask.
 Shift + click selects several texts: Merge (M) makes one text of them (e.g.
 the columns of one sentence detected apart), so it is translated and
 typeset as a whole.
-The Brush (B) paints the selected text's mask instead (what Clean removes,
+The Brush (B) paints the selected text's mask instead (what Clean removes, plus 2 px,
 e.g. a glyph or furigana YOLO cut off): drag adds, right drag / Alt + drag
 erases, [ and ] change its size. Its box grows to hold what is added, so OCR
 reads it too (it never shrinks); its text and translation stay. Read it again
@@ -58,8 +58,8 @@ drawing one, the brush, growing / shrinking a mask.
 [Translations]
 Filled by the Translate step or imported from a .csv file (Export CSV, edit
 it outside, Import CSV); an import is one undo step, like a run.
-Double-clicking the translation in a row edits it (undoable; emptied: no
-translation). A text that
+Double-clicking the translation in a row edits it, with its font and size
+(undoable; emptied: no translation). A text that
 changes loses its translation (see core/chapter.py).
 
 [Cleaned pages]
@@ -73,6 +73,8 @@ The "typeset" checkbox shows the translations set on the cleaned page
 always matches the current texts: there is no step to run, nothing to save.
 Export PSD writes the same pages as layered files, on the chosen scope; PSDs
 already there may have been retouched by hand: the user is asked first.
+The fonts and sizes come from the config; a text can have its own (see
+[Translations]).
 sazba, which draws them, is only imported when one of the two is used.
 """
 
@@ -98,12 +100,13 @@ from komapress.core import brush
 from komapress.core.box import Box
 from komapress.core.chapter import Chapter, Page, Region, TextRegion
 from komapress.core.texts_csv import export_csv, import_csv
+from komapress.core.typeset import Sizes
 from komapress.gui.canvas import KINDS, PageCanvas, to_pixmap
 from komapress.gui.edits import (
     AddText, Change, ChangeMask, ChangeRegion, DeleteText, EditCommand, EditText, EditTranslation, MergeTexts,
     MoveText, StepRun,
 )
-from komapress.gui.text_dialog import ask_text
+from komapress.gui.text_dialog import ask_text, ask_translation
 from komapress.gui.text_list import TRANSLATION, TextList
 from komapress.gui.worker import Job, PageWorker
 from komapress.pipeline.clean import clean_pages, load_inpainter
@@ -178,6 +181,7 @@ class MainWindow(QMainWindow):
         self.text_rows: list[TextRegion] = []  # text list row -> text region
         self.reading: TextRegion | None = None  # text being read alone (right click)
         self.typesetter: Any = None  # of the typeset view, loaded on its first use
+        self.drawn_sizes: dict[TextRegion, int] = {}  # type size of each text of that view
         self.shown_warnings: tuple[Page, list[str]] | None = None  # last ones of that view
 
         self.undo_stack = QUndoStack(self)
@@ -359,7 +363,7 @@ class MainWindow(QMainWindow):
         self.text_list = TextList()
         self.text_list.currentRowChanged.connect(self.on_text_row_chosen)
         self.text_list.edit_requested.connect(self.on_text_edit)
-        self.text_list.setToolTip("Double-click a text or its translation to edit it (Enter, F2)\n"
+        self.text_list.setToolTip("Double-click a text or its translation (with its font and size) to edit it (Enter, F2)\n"
                                   "Drag a row to change the reading order\n"
                                   "Right-click to read the text again or change its mask")
         self.text_list.model().rowsMoved.connect(self.on_text_rows_moved)
@@ -658,7 +662,7 @@ class MainWindow(QMainWindow):
             from komapress.pipeline.typeset import load_typesetter, preview  # see [Typeset pages]
             if self.typesetter is None:
                 self.typesetter = load_typesetter()
-            pixels, boxes, warnings = preview(self.typesetter, page)
+            pixels, boxes, self.drawn_sizes, warnings = preview(self.typesetter, page)
         except Exception as exc:  # no sazba, no font, ...
             log.error("%s: could not be typeset -- %s", page.filename, exc)
             return None
@@ -852,6 +856,16 @@ class MainWindow(QMainWindow):
         self.kind_boxes[EDIT_KIND].setChecked(True)  # to see what it does
         self._change_mask(region, "grow mask" if pixels > 0 else "shrink mask", polygons, added=pixels > 0)
 
+    def automatic_size(self, page: Page, region: TextRegion) -> int:
+        """Where to start from to choose the size of a text: the one it has on
+        the typeset page, else the reference size."""
+        if self.typeset_box.isChecked() and region in self.drawn_sizes:
+            return self.drawn_sizes[region]
+        try:
+            return Sizes.on(page).reference
+        except ValueError:  # wrong FONT_SIZES: said when typesetting
+            return Sizes.recommended(page).reference
+
     def on_text_edit(self, row: int, part: str) -> None:
         """Edit a text, or its translation, from its row."""
         page = self.current_page
@@ -859,9 +873,13 @@ class MainWindow(QMainWindow):
             return
         region = self.text_rows[row]
         if part == TRANSLATION:
-            translation = ask_text(self, "Edit translation", f"Translation {row + 1}:", region.translation or "")
-            if translation is not None and (translation or None) != region.translation:
-                self._push(EditTranslation(self.page_edited, page, region, translation or None))
+            answer = ask_translation(self, "Edit translation", f"Translation {row + 1}:", region.translation or "",
+                                     region.font, region.size, list(config.FONTS), self.automatic_size(page, region))
+            if answer is not None:
+                translation, font, size = answer
+                new = (translation or None, font, size)
+                if new != (region.translation, region.font, region.size):
+                    self._push(EditTranslation(self.page_edited, page, region, *new))
             return
         text = ask_text(self, "Edit text", f"Text {row + 1}:", region.text or "")
         if text is not None:

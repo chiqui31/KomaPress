@@ -4,3 +4,4 @@ onnxruntime>=1.17
 ctranslate2>=4.0
 sentencepiece>=0.2
 PySide6-Essentials>=6.7
+sazba>=0.1

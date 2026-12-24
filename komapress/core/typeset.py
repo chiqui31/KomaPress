@@ -18,10 +18,14 @@ LOWER em below: typesetters set text a little low. A text outside any bubble
 starts where the original started.
 
 [Size]
-`Sizes` are given for a page of REFERENCE_PAGE pixels and scaled to the page
-(`Sizes.on`), so that a chapter in a higher resolution looks the same. From `Sizes.smallest` to `Sizes.largest`, whole pixels. Each size is laid out
+`Sizes` are the ones written in the PSD, in pixels: FONT_SIZES in the config, or
+the recommended ones when it has none. Those
+(`Sizes.recommended`) are RECOMMENDED on a page of REFERENCE_PAGE pixels and
+follow its size, so that a chapter in a higher resolution looks the same.
+From `Sizes.smallest` to `Sizes.largest`, whole pixels. Each size is laid out
 and scored; in practice short texts get the largest and dense ones a smaller
-one. A text written much smaller than the others in the original (an aside:
+one. A size chosen by the user for a text (`TextRegion.size`) is used as it is.
+A text written much smaller than the others in the original (an aside:
 glyphs under ASIDE times the page's median) gets the smallest size.
 
 [Line breaks]
@@ -42,18 +46,20 @@ from __future__ import annotations
 import heapq
 import re
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Callable, Protocol
 
 import cv2
 import numpy as np
 
+from komapress import config
 from komapress.core.chapter import Page, Region, TextRegion
 from komapress.core.order import text_bubbles
 
 LEADING = 1.2         # line spacing, em (Photoshop's automatic leading)
 MARGIN = 0.2          # least distance of the glyphs to the outline, em
 PAGE_MARGIN = 2       # the same to the border of the page, pixels
-REFERENCE_PAGE = (960, 1365)  # width, height of the page `Sizes` are given for
+RECOMMENDED = (21, 18, 24)    # reference, smallest and largest sizes...
+REFERENCE_PAGE = (960, 1365)  # ...on a page of this width and height
 PAGE_TOUCH = 4        # a bubble this close to the border is cut by it, pixels
 BORDER = 32           # pixels a bubble cut by the border is continued past it
 CORE = 0.2            # core of a bubble: deeper than this share of its depth
@@ -110,11 +116,22 @@ class Sizes:
     smallest: int
     largest: int
 
-    def on(self, page: Page) -> Sizes:
-        """Scaled to `page`: by its height, or by its width when it is less (a
+    @classmethod
+    def recommended(cls, page: Page) -> Sizes:
+        """For the size of `page`: its height, or its width when it is less (a
         double page is as high as a single one, a long strip as wide)."""
         scale = min(page.width / REFERENCE_PAGE[0], page.height / REFERENCE_PAGE[1])
-        return Sizes(*(max(1, round(s * scale)) for s in (self.reference, self.smallest, self.largest)))
+        return cls(*(max(1, round(s * scale)) for s in RECOMMENDED))
+
+    @classmethod
+    def on(cls, page: Page) -> Sizes:
+        """The ones of the config, else the recommended ones."""
+        if config.FONT_SIZES is None:
+            return cls.recommended(page)
+        smallest, reference, largest = config.FONT_SIZES
+        if not 0 < smallest <= reference <= largest:
+            raise ValueError(f"FONT_SIZES in the config: {config.FONT_SIZES} is not (smallest, reference, largest)")
+        return cls(reference, smallest, largest)
 
 
 @dataclass(frozen=True)
@@ -135,17 +152,18 @@ class _Atom:
     joint: str   # "space", "hyphen" (inside a word), "glued" (nothing between) or "dots"
 
 
-def typeset_page(page: Page, measure: Measure, sizes: Sizes) -> list[Setting]:
-    """Lay out every translated text of `page` (its size must be known)."""
-    sizes = sizes.on(page)
+def typeset_page(page: Page, measure: Callable[[TextRegion], Measure], sizes: Sizes) -> list[Setting]:
+    """Lay out every translated text of `page` (its size must be known).
+    `measure` gives the font of a text."""
     rooms = _rooms(page, sizes)
     asides, bubbles = _asides(page), text_bubbles(page)
     settings = []
     for text in page.texts:
         if not text.translation or not text.translation.strip():
             continue
-        tried = [sizes.smallest] if text in asides else range(sizes.smallest, sizes.largest + 1)
-        settings.append(_typeset(text, rooms[text], bubbles[text] is not None, page, measure,
+        tried = ([text.size] if text.size else [sizes.smallest] if text in asides
+                 else range(sizes.smallest, sizes.largest + 1))
+        settings.append(_typeset(text, rooms[text], bubbles[text] is not None, page, measure(text),
                                  sizes.reference, tried))
     return settings
 
@@ -164,7 +182,7 @@ def _rooms(page: Page, sizes: Sizes) -> dict[TextRegion, np.ndarray]:
             sharing.setdefault(bubble, []).append(text)
         else:
             x1, y1, x2, y2 = text.bbox
-            grow = FREE_GROW * sizes.reference
+            grow = FREE_GROW * (text.size or sizes.reference)
             x1, y1, x2, y2 = x1 - grow, y1 - grow, x2 + grow, y2 + grow
             room = _mask(shape, [np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]])])
             taken = [p for r in page.regions if r is not text and r.kind in ("bubble", "text") for p in r.polygons]

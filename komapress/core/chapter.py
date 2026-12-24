@@ -15,7 +15,8 @@ drawn or edited by the user has no mask any more: its only polygon is the 4
 corners of its box, and its confidence 1.0. Likewise a text typed or
 confirmed by the user has the text confidence 1.0; a text read below
 OCR_FLAG_CONF is doubtful until then. A translation belongs to its text: it
-is cleared whenever the text changes.
+is cleared whenever the text changes. The font and size chosen for a text stay
+(a shout is still one).
 
 [Page]
     layout   panels, bubbles and sfx: shapes only, to help ordering
@@ -107,6 +108,8 @@ class TextRegion(Region):
     text: str | None = None  # OCR result (None: not read yet)
     text_conf: float | None = None  # OCR confidence (1.0: checked by the user)
     translation: str | None = None  # English (None: not translated yet)
+    font: str | None = None  # name in config.FONTS (None: the default one)
+    size: int | None = None  # type size, pixels (None: automatic)
 
     @classmethod
     def drawn(cls, box: Box) -> TextRegion:
@@ -128,15 +131,18 @@ class TextRegion(Region):
             "text": self.text,
             "text_conf": None if self.text_conf is None else round(self.text_conf, 4),
             "translation": self.translation,
+            "font": self.font,
+            "size": self.size,
         }
 
     @staticmethod
     def from_dict(data: dict) -> TextRegion:
-        """`text_conf` and `translation` are absent from files saved before
-        they existed."""
+        """`text_conf`, `translation`, `font` and `size` are absent from files
+        saved before they existed."""
         return TextRegion("text", data["conf"], _load_polygons(data),
                           Box.from_dict(data["box"]), data["source"], data["text"],
-                          data.get("text_conf"), data.get("translation"))
+                          data.get("text_conf"), data.get("translation"),
+                          data.get("font"), data.get("size"))
 
 
 def _save_polygons(polygons: list[np.ndarray]) -> list:
