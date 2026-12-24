@@ -1,1 +1,1 @@
-"""KomaPress: local, CPU-first manga text detection."""
+"""KomaPress: local, CPU-first manga translation, from text detection to typesetting."""

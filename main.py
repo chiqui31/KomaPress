@@ -1,4 +1,4 @@
-"""KomaPress: local manga text detection. Run `python main.py` to open the app."""
+"""KomaPress: local manga translation tool. Run `python main.py` to open the app."""
 
 import logging
 import sys

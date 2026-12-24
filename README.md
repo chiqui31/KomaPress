@@ -1,7 +1,8 @@
 # KomaPress
 
-Local, CPU-first manga text detection, OCR and translation, **Japanese to
-English only**.
+Local, CPU-first manga translation tool, **Japanese to English only**: text
+detection, OCR, translation, cleaning and typesetting, with a GUI to check and
+correct every step.
 
 Current scope:
 - detect **panels, speech bubbles, texts and sfx** on every page of a chapter
@@ -48,17 +49,15 @@ models/
 │   ├── target_vocabulary.json
 │   ├── spm.ja.nopretok.model
 │   └── spm.en.nopretok.model
-└── LaMa-Large-ONNX-FP32.onnx     cleaning (LaMa, manga weights)
+└── LGLaMa.onnx                   cleaning (LaMa, manga weights)
 ```
 
 - Detection: YOLOv11 segmentation model from
   [huggingface.co/chiqui7/yolo11-manga-seg](https://huggingface.co/chiqui7/yolo11-manga-seg)
-- OCR: Hayai OCR files from [https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova-onnx](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova-onnx)
-  (int4 `prefill` and int8 `decode`; take the four files from the same version.
-  The repository states no license, the original model is Apache-2.0)
-- Translation: Sugoi v4 files from [https://huggingface.co/entai2965/sugoi-v4-ja-en-ctranslate2](https://huggingface.co/entai2965/sugoi-v4-ja-en-ctranslate2)
-  (all files side by side in one folder)
-- Cleaning: `LaMa-Large-ONNX-FP32.onnx` from [https://huggingface.co/neavo/LaMa-Large-ONNX-FP32](https://huggingface.co/neavo/LaMa-Large-ONNX-FP32)
+- OCR: Hayai OCR files from [https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova-onnx](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova-onnx) (int4 `prefill` and int8 `decode`; take the four files from the same version)
+- Translation: Sugoi v4 files from [https://huggingface.co/entai2965/sugoi-v4-ja-en-ctranslate2](https://huggingface.co/entai2965/sugoi-v4-ja-en-ctranslate2) (all files side by side in one folder)
+- Cleaning: LGLaMa from [https://huggingface.co/neavo/LGLaMa-ONNX](https://huggingface.co/neavo/LGLaMa-ONNX)
+  (download `model.onnx` and rename it `LGLaMa.onnx`)
 
 Typesetting also needs at least one comic font (`.otf` or `.ttf`), not provided
 because most of them can't be redistributed. Create `komapress/config_local.py`,

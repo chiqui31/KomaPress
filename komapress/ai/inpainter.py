@@ -1,4 +1,4 @@
-"""LaMa inpainting ONNX wrapper (neavo/LaMa-Large-ONNX-FP32, manga weights).
+"""LaMa inpainting ONNX wrapper (neavo/LGLaMa-ONNX, manga weights).
 
 Lama.inpaint(rgb, mask) -> rgb of the same size: the masked pixels redrawn
 from their surroundings, the others unchanged.
