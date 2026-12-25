@@ -195,3 +195,8 @@ komapress/
     ├── edits.py         undoable edits
     └── worker.py        background thread for the steps
 ```
+
+## License
+
+The code is under the MIT license. The models and fonts are not included and have
+their own licenses.
